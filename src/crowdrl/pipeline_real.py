@@ -40,6 +40,16 @@ def _read(root: Path, name: str) -> pd.DataFrame | None:
 def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     log = lambda *a: print(*a, flush=True) if verbose else None
+    import time
+
+    _t = [time.time()]
+
+    def _lap():
+        dt = time.time() - _t[0]
+        _t[0] = time.time()
+        return f"{dt:.0f}s"
+
+    log("loading CRSP ...")
     start, end = pd.Timestamp(cfg["sample"]["start"]), pd.Timestamp(cfg["sample"]["end"])
     ucfg = cfg.get("universe", {})
     crsp = raw / "crsp"
@@ -58,7 +68,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     else:
         ret_oc = ret
     univ = universe_mask(me, prc, ucfg.get("top_n", 3000), ucfg.get("min_price", 5.0), ucfg.get("min_age_days", 252))
-    log(f"panels: {ret.shape[0]} days x {ret.shape[1]} permnos; mean universe size {univ.sum(1).mean():.0f}")
+    log(f"panels: {ret.shape[0]} days x {ret.shape[1]} permnos; mean universe size {univ.sum(1).mean():.0f}  [{_lap()}]")
 
     # ---------------- signals (known after close t -> used from t+1)
     sig = {"momentum": momentum_signal(ret), "reversal": reversal_signal(ret)}
@@ -80,7 +90,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
             continue
         spec = FACTOR_SPECS[k]
         factors[k] = build_factor(sig[k].shift(1), ret, univ, spec["formation"], spec["sign"])
-        log(f"factor {k}: {int(factors[k]['formation'].sum())} formation dates")
+        log(f"factor {k}: {int(factors[k]['formation'].sum())} formation dates  [{_lap()}]")
 
     # restrict to sample
     keep = (ret.index >= start) & (ret.index <= end)
@@ -97,6 +107,8 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         raise KeyError("taq_iid must carry permno (map it in configs/wrds.yaml or link symbols first)")
     oi = iid.pivot_table(index="date", columns="permno", values="oi_dollar").reindex(index=dates, columns=cols)
     oi = oi * float(cfg.get("taq_iid", {}).get("dollar_scale", 1e-6))     # -> $M
+    log(f"order imbalance: {int(oi.notna().values.sum()):,} stock-days with data  [{_lap()}]")
+    log("fund flow pressure (CRSP mutual funds) ...")
 
     # ---------------- forced mutual-fund flow pressure
     fip = None
@@ -112,18 +124,29 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         hold = _read(mf, "holdings")
         pm = _rp(mf / "portnomap.parquet")
         if hold is not None:
-            h = hold.merge(pm, on="crsp_portno")
-            h = h[(h["report_dt"] >= pd.to_datetime(h["begdt"])) & (h["report_dt"] <= pd.to_datetime(h["enddt"]).fillna(pd.Timestamp("2099-12-31")))]
-            h = h.rename(columns={"crsp_fundno": "fund"})
-            h["dollars"] = h["market_val"] / 1e6
-            fip = _fip_daily(h, fl, dates, cols, psi=float(cfg.get("psi", 0.5)))
-            log(f"FIP: non-zero stock-days {(fip.fillna(0) != 0).values.sum():,}")
+            # Holdings are per portfolio (crsp_portno); flows/TNA are per share class (crsp_fundno).
+            # Aggregate share-class flows and TNA to the portfolio, so FIP = sum_p dollars_ip / TNA_p * flow_p.
+            pm = pm.assign(begdt=pd.to_datetime(pm["begdt"]),
+                           enddt=pd.to_datetime(pm["enddt"]).fillna(pd.Timestamp("2099-12-31")))
+            fp = fl.merge(pm, left_on="fund", right_on="crsp_fundno")
+            fp = fp[(fp["date"] >= fp["begdt"]) & (fp["date"] <= fp["enddt"])].dropna(subset=["flow", "tna"])
+            fp = fp.groupby(["crsp_portno", "date"], as_index=False)[["flow", "tna"]].sum()
+            fp = fp.rename(columns={"crsp_portno": "fund"})
+            h = hold[hold["permno"].isin(cols)].rename(columns={"crsp_portno": "fund"})
+            h = h[(h["report_dt"] >= start - pd.Timedelta(days=400)) & (h["report_dt"] <= end)]
+            h = h.assign(dollars=h["market_val"] / 1e6)
+            fip = _fip_daily(h, fp, dates, cols, psi=float(cfg.get("psi", 0.5)))
+            log(f"FIP: {fp['fund'].nunique():,} active portfolios; non-zero stock-days "
+                f"{(fip.fillna(0) != 0).values.sum():,}  [{_lap()}]")
 
     # ---------------- 13F anchors
     anchors = None
     s34 = _read(raw / "tfn", "s34")
     if s34 is not None and len(factors):
+        s34 = s34[(s34["rdate"] >= start - pd.Timedelta(days=200)) & (s34["rdate"] <= end)]
+        log(f"13F: {len(s34):,} holdings rows in window ...")
         s = cusip_to_permno(s34, names, "rdate")
+        s = s[s["permno"].isin(cols)]
         pr = prc.stack().rename("prc").reset_index()
         s = pd.merge_asof(s.sort_values("rdate"), pr.sort_values("date"), left_on="rdate", right_on="date",
                           by="permno", direction="backward")
@@ -132,7 +155,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()}
         avail = pd.Series(inst.index + pd.Timedelta(days=45), index=inst.index)
         anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)))
-        log(f"13F anchors: {len(anchors)} quarters")
+        log(f"13F anchors: {len(anchors)} quarters  [{_lap()}]")
 
     # ---------------- execution profile (estimated on the first third, then frozen)
     names_f = list(factors)
@@ -150,7 +173,9 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         a0 = anchors.iloc[0]
         kappa0 = np.array([max(a0.get(f"kappa_{k}", np.nan), 1.0) if np.isfinite(a0.get(f"kappa_{k}", np.nan)) else kappa0[i]
                            for i, k in enumerate(names_f)])
-    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors)
+    log(f"crowd filter over {len(dates)} days ...")
+    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose)
+    log(f"crowd filter done  [{_lap()}]")
 
     # ---------------- write features
     res["kappa_mean"].to_parquet(out / "kappa_mean.parquet")
@@ -165,6 +190,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     sigma.to_parquet(out / "sigma.parquet")
     oi.to_parquet(out / "oi.parquet")
 
+    log(f"features written to {out}  [{_lap()}]")
     # ---------------- Gate A: co-impact test
     split = dates[int(len(dates) * float(cfg.get("gate_a_split", 0.6)))]
     gate = {}

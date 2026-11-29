@@ -53,7 +53,7 @@ def quarterly_13f_anchor(inst_dollars: pd.DataFrame, held: dict[str, pd.DataFram
 def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFrame], oi: pd.DataFrame,
                      V: pd.DataFrame, omega: np.ndarray, kappa0: np.ndarray, fip: pd.DataFrame | None = None,
                      beta_mkt: pd.DataFrame | None = None, anchors: pd.DataFrame | None = None,
-                     rw_frac: float = 0.004, unwind_speed: float = 0.08, horizon: int = 5) -> dict:
+                     rw_frac: float = 0.004, unwind_speed: float = 0.08, horizon: int = 5, progress: bool = False) -> dict:
     names = list(trade)
     K = len(names)
     dates, permnos = oi.index, oi.columns
@@ -71,17 +71,20 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
     qhat = np.zeros((T, horizon, N))
     readings = []
     Vv = V.reindex(index=dates, columns=permnos).values
-    for t in range(T):
+    fip_v = fip.reindex(index=dates, columns=permnos).fillna(0.0).values if fip is not None else None
+    from tqdm import tqdm
+
+    for t in tqdm(range(T), desc="  crowd filter", unit="day", disable=not progress, dynamic_ncols=True):
         s = imm.summary()
         out_k[t], out_v[t], out_p[t] = s["kappa_mean"], s["kappa_var"], s["p_unwind"]
-        f_t = fip.reindex(index=[dates[t]], columns=permnos).fillna(0.0).values[0] if fip is not None else None
+        f_t = fip_v[t] if fip_v is not None else None
         qhat[t] = forecast_path(t, d, h, omega, s["kappa_mean"], s["p_unwind"], unwind_speed, horizon, f_t)
         # today's measurements (enter the filter after trading)
         y = oi.values[t]
         regs = np.concatenate([X[:, t].T, h[:, t - 1].T if t > 0 else np.zeros((N, K))], axis=1)
         controls = []
         if fip is not None:
-            controls.append(fip.reindex(index=[dates[t]], columns=permnos).values[0])
+            controls.append(fip_v[t])
         if beta_mkt is not None:
             controls.append(beta_mkt.reindex(index=[dates[t]], columns=permnos).values[0] * np.nanmean(y))
         C = np.column_stack(controls) if controls else None

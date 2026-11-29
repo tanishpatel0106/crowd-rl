@@ -34,24 +34,28 @@ def flow_induced_pressure(holdings: pd.DataFrame, flows: pd.DataFrame, psi: floa
     fl = flows.dropna(subset=["flow", "tna"]).copy()
     if exclude_funds:
         fl = fl[~fl["fund"].isin(exclude_funds)]
+    fl = fl[fl["tna"] > 0]
     fl["rel"] = fl["flow"] / fl["tna"]
     if extreme_only is not None:
         fl = fl[fl["rel"].abs() >= extreme_only]
-    h = holdings.sort_values("date_available")
+    empty = pd.DataFrame(columns=["permno", "date", "fip"])
+    if fl.empty or holdings.empty:
+        return empty
+    # latest holdings snapshot available at each flow date (as-of merge per fund, vectorised)
+    snaps = holdings[["fund", "date_available"]].drop_duplicates()
+    fl["date"] = pd.to_datetime(fl["date"])
+    snaps = snaps.assign(date_available=pd.to_datetime(snaps["date_available"]))
+    m = pd.merge_asof(fl.sort_values("date"), snaps.sort_values("date_available"), left_on="date",
+                      right_on="date_available", by="fund", direction="backward").dropna(subset=["date_available"])
+    h = holdings[["fund", "date_available", "permno", "dollars"]].assign(
+        date_available=pd.to_datetime(holdings["date_available"]))
     out = []
-    for fund, g in fl.groupby("fund"):
-        hf = h[h["fund"] == fund]
-        if hf.empty:
-            continue
-        for _, row in g.iterrows():
-            avail = hf[hf["date_available"] <= row["date"]]
-            if avail.empty:
-                continue
-            last = avail[avail["date_available"] == avail["date_available"].max()]
-            out.append(pd.DataFrame({"permno": last["permno"].values, "date": row["date"],
-                                     "fip": psi * last["dollars"].values * row["rel"]}))
+    for _, g in m.groupby(m["date"].dt.to_period("M")):       # month chunks bound memory
+        j = g[["fund", "date_available", "date", "rel"]].merge(h, on=["fund", "date_available"])
+        j["fip"] = psi * j["dollars"] * j["rel"]
+        out.append(j.groupby(["permno", "date"], as_index=False)["fip"].sum())
     if not out:
-        return pd.DataFrame(columns=["permno", "date", "fip"])
+        return empty
     return pd.concat(out).groupby(["permno", "date"], as_index=False)["fip"].sum()
 
 
