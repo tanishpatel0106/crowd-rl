@@ -21,22 +21,30 @@ tables:
   mf_hdr: crsp.fund_hdr
   mf_portnomap: crsp.portnomap
   mf_holdings: crsp.holdings
+  taq_link: wrdsapps_link_crsp_taqm.taqmclink   # CONFIRM (older name: wrdsapps.taqmclink)
 
-# WRDS Intraday Indicators: names vary by release - CONFIRM with
-#   crowdrl wrds-describe <library> <table>
-# then map your columns onto the canonical names below.
+# WRDS Intraday Indicators: one table per year, confirmed columns (wrds-describe taqmsec wrds_iid_2003).
+# `columns` values are source columns or SQL expressions over the IID table (alias a).
 taq_iid:
-  table_pattern: "taqmsec.wrds_iid_{year}"     # CONFIRM
+  table_pattern: "taqmsec.wrds_iid_{year}"
   dollar_scale: 1.0e-6                        # source $ -> $M
-  columns:                                    # canonical: source column  (CONFIRM every entry)
+  columns:
     date: date
+    oi_dollar: "a.buy_dv_lr - a.sell_dv_lr"           # Lee-Ready signed dollar imbalance (main measure)
+    oi_dollar_wrds: "a.buy_dv_wrds - a.sell_dv_wrds"  # alternate trade signing (robustness)
+    oi_dollar_inst: "coalesce(a.buy_dv_inst20k, 0) - coalesce(a.sell_dv_inst20k, 0)"  # trades >= $20k
+    dollar_vol: total_dv_lr
+    eff_spread: effectivespread_percent_dw
+    price_impact: percentpriceimpact_lr_dw
+  # The IID tables have symbols, not PERMNO: join the WRDS TAQ-CRSP link table.
+  # CONFIRM the table name with `crowdrl wrds-check` (it is listed in `tables:` below as taq_link).
+  link:
+    table: wrdsapps_link_crsp_taqm.taqmclink
+    date: date
+    sym_root: sym_root
+    sym_suffix: sym_suffix
     permno: permno
-    oi_dollar: oimb_dollar
-    buy_vol_lr: buyvol_lr
-    sell_vol_lr: sellvol_lr
-    kyle_lambda: kyle_lambda
-    eff_spread: effective_spread
-    dollar_vol: dollar_volume
+    where: "b.match_lvl <= 2"                 # keep good matches only
 
 universe:
   top_n: 3000
