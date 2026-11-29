@@ -139,24 +139,60 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
           + (" (--force)" if force else "") + ".", flush=True)
     if not pending:
         return {"pulled": 0, "skipped": skipped, "failed": []}
+    import sqlalchemy as sa
+
     failed = []
+    overall = None
     t_start = time.time()
-    overall = tqdm(total=len(pending), unit="file", position=0, dynamic_ncols=True, disable=not show_progress,
-                   bar_format="{desc} {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} files [{elapsed}<{remaining}]")
     try:
         with engine.connect() as conn:
-            for i, t in enumerate(pending):
-                overall.set_description_str(f"[{i + 1}/{len(pending)}] {t.name:<24}")
-                t0 = time.time()
+            # 1) size every pending file first, so the overall bar and ETA are in rows, not files
+            sizes = {}
+            sizing = tqdm(pending, desc="Sizing files", unit="file", leave=False, dynamic_ncols=True,
+                          disable=not show_progress)
+            for t in sizing:
+                sizing.set_postfix_str(t.name)
                 try:
-                    total = None
-                    if t.count:
-                        import sqlalchemy as sa
+                    sizes[t.name] = int(conn.execute(sa.text(f"select count(*) from ({t.sql}) q"), t.params).scalar()) \
+                        if t.count else 0
+                except Exception:  # noqa: BLE001 - the real pull will report the error
+                    conn.rollback()
+                    sizes[t.name] = 0
+            sizing.close()
+            total_rows = sum(sizes.values())
+            print(f"{total_rows:,} rows to pull across {len(pending)} files.", flush=True)
+            overall = tqdm(total=total_rows, unit="row", unit_scale=True, position=0, dynamic_ncols=True,
+                           disable=not show_progress,
+                           bar_format="{desc} {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} rows "
+                                      "[{elapsed} elapsed, {remaining} left, {rate_fmt}]")
+            for i, t in enumerate(pending):
+                left = len(pending) - i
+                overall.set_description_str(f"[file {i + 1}/{len(pending)}, {left} left] {t.name:<20}")
+                t0 = time.time()
+                expected = sizes.get(t.name, 0)
+                pulled = 0
+                try:
+                    class _Both:
+                        """Per-file row bar that also advances the overall bar."""
 
-                        total = conn.execute(sa.text(f"select count(*) from ({t.sql}) q"), t.params).scalar()
-                    bar = lambda n: tqdm(total=n, unit="row", unit_scale=True, position=1, leave=False,
-                                         dynamic_ncols=True, disable=not show_progress, desc=f"  {t.name}")
-                    df = _read_chunks(conn, t.sql, t.params, total, bar)
+                        def __init__(self, n):
+                            self.bar = tqdm(total=n or None, unit="row", unit_scale=True, position=1, leave=False,
+                                            dynamic_ncols=True, disable=not show_progress, desc=f"  {t.name}")
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *a):
+                            self.bar.close()
+
+                        def update(self, n):
+                            nonlocal pulled
+                            self.bar.update(n)
+                            step = min(n, max(expected - pulled, 0))
+                            pulled += n
+                            overall.update(step)
+
+                    df = _read_chunks(conn, t.sql, t.params, expected, _Both)
                     if t.post is not None:
                         df = t.post(df)
                     t.out.parent.mkdir(parents=True, exist_ok=True)
@@ -179,12 +215,14 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
                         conn.rollback()
                     except Exception:  # noqa: BLE001
                         pass
-                overall.update(1)
+                overall.update(max(expected - pulled, 0))   # keep totals consistent if a file was short or failed
     except KeyboardInterrupt:
-        overall.close()
+        if overall is not None:
+            overall.close()
         print("\nInterrupted. Finished files are kept; run the same command again to resume.")
         raise SystemExit(130)
-    overall.close()
+    if overall is not None:
+        overall.close()
     print(f"\nPulled {len(pending) - len(failed)} files in {_fmt_dur(time.time() - t_start)}; "
           f"{skipped} skipped; {len(failed)} failed.")
     for name, err in failed:
