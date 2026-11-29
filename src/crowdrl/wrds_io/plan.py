@@ -128,6 +128,18 @@ class _Stop(Exception):
     pass
 
 
+def decimals_to_float(df: pd.DataFrame) -> pd.DataFrame:
+    """Postgres `numeric` arrives as Python Decimal (object dtype); convert those columns to float64."""
+    from decimal import Decimal
+
+    for c in df.columns:
+        if df[c].dtype == object:
+            s = df[c].dropna()
+            if len(s) and isinstance(s.iloc[0], Decimal):
+                df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
+    return df
+
+
 def _read_chunks(conn, sql, params, on_rows, stop, chunksize=100_000):
     import sqlalchemy as sa
 
@@ -140,9 +152,10 @@ def _read_chunks(conn, sql, params, on_rows, stop, chunksize=100_000):
         rows = res.fetchmany(chunksize)
         if not rows:
             break
-        parts.append(pd.DataFrame(rows, columns=cols))
+        parts.append(decimals_to_float(pd.DataFrame(rows, columns=cols)))
         on_rows(len(rows))
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
+    parts = [x for x in parts if len(x)]
+    return decimals_to_float(pd.concat(parts, ignore_index=True)) if parts else pd.DataFrame(columns=cols)
 
 
 def _count(engine, t: Task) -> int:

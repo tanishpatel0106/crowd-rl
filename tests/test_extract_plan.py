@@ -88,3 +88,20 @@ def test_parallel_workers_pull_everything(tmp_path):
     assert r["pulled"] == 8 and [n for n, _ in r["failed"]] == ["crsp.bad x"]
     assert all(t.status() == "done" and t.meta()["rows"] == 50 for t in ts)
     assert plan.run(ts, engine=eng, show_progress=False, workers=3)["pulled"] == 0
+
+
+def test_decimal_columns_become_float(tmp_path):
+    from decimal import Decimal
+
+    import numpy as np
+    import pandas as pd
+
+    from crowdrl.pipeline_real import _read
+
+    df = pd.DataFrame({"permno": [1, 2], "ret": [Decimal("0.01"), None], "dlret": [Decimal("-0.3"), Decimal("0.0")]})
+    (tmp_path / "x").mkdir()
+    df.to_parquet(tmp_path / "x" / "part.parquet")          # what the earlier extractor wrote
+    out = _read(tmp_path, "x")
+    assert out["ret"].dtype == np.float64 and out["dlret"].dtype == np.float64
+    assert (1 + out["ret"].fillna(0)) * (1 + out["dlret"]) is not None   # arithmetic works
+    assert plan.decimals_to_float(df.copy())["dlret"].tolist() == [-0.3, 0.0]

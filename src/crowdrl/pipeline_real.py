@@ -21,12 +21,20 @@ from .impact.coimpact_test import build_panel, gate_a
 from .wrds_io.links import cusip_to_permno, gvkey_to_permno
 
 
+def _rp(path) -> pd.DataFrame:
+    """read_parquet + convert Decimal columns (files written by earlier extractor versions) to float."""
+    from .wrds_io.plan import decimals_to_float
+
+    return decimals_to_float(pd.read_parquet(path))
+
+
 def _read(root: Path, name: str) -> pd.DataFrame | None:
     p = root / name
     if not p.exists():
         return None
     files = sorted(p.rglob("*.parquet")) if p.is_dir() else [p]
-    return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True) if files else None
+    frames = [x for x in (_rp(f) for f in files) if len(x)]
+    return pd.concat(frames, ignore_index=True) if frames else None
 
 
 def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dict:
@@ -94,15 +102,15 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     fip = None
     mf = raw / "mf"
     if (mf / "tna.parquet").exists():
-        tna = pd.read_parquet(mf / "tna.parquet").rename(columns={"crsp_fundno": "fund", "caldt": "date",
+        tna = _rp(mf / "tna.parquet").rename(columns={"crsp_fundno": "fund", "caldt": "date",
                                                                    "mtna": "tna", "mret": "ret"})
-        hdr = pd.read_parquet(mf / "fund_hdr.parquet")
+        hdr = _rp(mf / "fund_hdr.parquet")
         passive = set(hdr.loc[(hdr["index_fund_flag"].fillna("").astype(str).str.len() > 0) |
                               (hdr["et_flag"].fillna("").astype(str).str.len() > 0), "crsp_fundno"])
         fl = fund_flows(tna)
         fl = fl[~fl["fund"].isin(passive)]
         hold = _read(mf, "holdings")
-        pm = pd.read_parquet(mf / "portnomap.parquet")
+        pm = _rp(mf / "portnomap.parquet")
         if hold is not None:
             h = hold.merge(pm, on="crsp_portno")
             h = h[(h["report_dt"] >= pd.to_datetime(h["begdt"])) & (h["report_dt"] <= pd.to_datetime(h["enddt"]).fillna(pd.Timestamp("2099-12-31")))]
