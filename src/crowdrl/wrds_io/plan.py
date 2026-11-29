@@ -128,8 +128,18 @@ class _Stop(Exception):
     pass
 
 
+ID_COLS = ("permno", "lpermno", "permco", "crsp_fundno", "crsp_portno", "mgrno", "shrcd", "exchcd", "siccd",
+           "dlstcd", "fyear")
+
+
 def decimals_to_float(df: pd.DataFrame) -> pd.DataFrame:
-    """Postgres `numeric` arrives as Python Decimal (object dtype); convert those columns to float64."""
+    """Normalise WRDS column types.
+
+    * Postgres `numeric` arrives as Python Decimal (object dtype): convert to float64.
+    * Identifier columns (permno, fund/portfolio/manager numbers, codes) become int64 so that every
+      table joins on the same key type.  Rows with a missing permno cannot be linked and are dropped;
+      other identifiers with missing values become nullable Int64.
+    """
     from decimal import Decimal
 
     for c in df.columns:
@@ -137,6 +147,15 @@ def decimals_to_float(df: pd.DataFrame) -> pd.DataFrame:
             s = df[c].dropna()
             if len(s) and isinstance(s.iloc[0], Decimal):
                 df[c] = pd.to_numeric(df[c], errors="coerce").astype("float64")
+    for c in ID_COLS:
+        if c in df.columns and pd.api.types.is_numeric_dtype(df[c]):
+            if c in ("permno", "lpermno"):
+                df = df[df[c].notna()]
+                df[c] = df[c].astype("int64")
+            elif df[c].isna().any():
+                df[c] = df[c].astype("Int64")
+            else:
+                df[c] = df[c].astype("int64")
     return df
 
 
