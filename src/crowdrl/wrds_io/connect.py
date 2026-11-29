@@ -19,7 +19,7 @@ PORT = int(os.environ.get("WRDS_PORT", "9737"))
 DB = "wrds"
 
 
-def engine():
+def engine(pool_size: int = 5):
     import sqlalchemy as sa
 
     user = os.environ.get("WRDS_USERNAME")
@@ -27,7 +27,8 @@ def engine():
     if not user or not pw:
         raise RuntimeError("Set WRDS_USERNAME and WRDS_PASSWORD in the environment.")
     url = sa.engine.URL.create("postgresql+psycopg2", username=user, password=pw, host=HOST, port=PORT, database=DB)
-    return sa.create_engine(url, connect_args={"sslmode": "require", "connect_timeout": 20}, pool_pre_ping=True)
+    return sa.create_engine(url, connect_args={"sslmode": "require", "connect_timeout": 20}, pool_pre_ping=True,
+                            pool_size=pool_size, max_overflow=0)
 
 
 @contextmanager

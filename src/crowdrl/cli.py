@@ -213,7 +213,7 @@ def cmd_extract(args):
     if args.status:
         plan.print_status(tasks)
         return
-    res = plan.run(tasks, force=args.force)
+    res = plan.run(tasks, force=args.force, workers=args.workers)
     if res["failed"]:
         sys.exit(1)
 
@@ -309,6 +309,7 @@ def main(argv=None):
     s.add_argument("--years", nargs="*", type=int, help="limit yearly files to these years")
     s.add_argument("--status", action="store_true", help="show what is done / stale / missing; downloads nothing")
     s.add_argument("--force", action="store_true", help="re-download even files that are already done")
+    s.add_argument("--workers", type=int, default=4, help="files pulled at the same time (one WRDS connection each)")
     s.set_defaults(fn=cmd_extract)
     s = sub.add_parser("build-features")
     s.add_argument("--config", default=wcfg)

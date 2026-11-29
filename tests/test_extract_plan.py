@@ -75,3 +75,16 @@ def test_existing_files_without_fingerprint_are_kept(tmp_path):
     r = plan.run(ts, engine=eng, show_progress=False)
     assert r["pulled"] == 0 and r["skipped"] == 2
     assert ts[0].meta()["adopted"] and ts[0].meta()["rows"] == 2
+
+
+def test_parallel_workers_pull_everything(tmp_path):
+    eng = _engine(tmp_path)
+    root = tmp_path / "raw"
+    ts = [Task("crsp.dsf", f"{y}-{k}", root / f"y{y}_{k}.parquet",
+               "select permno, date, ret from dsf where date between :a and :b",
+               {"a": f"{y}-01-01", "b": f"{y}-12-31"}) for y in (2010, 2011) for k in range(4)]
+    bad = Task("crsp.bad", "x", root / "bad.parquet", "select * from no_such_table")
+    r = plan.run(ts + [bad], engine=eng, show_progress=False, workers=3)
+    assert r["pulled"] == 8 and [n for n, _ in r["failed"]] == ["crsp.bad x"]
+    assert all(t.status() == "done" and t.meta()["rows"] == 50 for t in ts)
+    assert plan.run(ts, engine=eng, show_progress=False, workers=3)["pulled"] == 0

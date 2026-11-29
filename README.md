@@ -39,6 +39,7 @@ crowdrl wrds-describe taqmsec <iid_table>     # find the Intraday Indicator colu
 crowdrl extract --status                      # what is done / stale / missing, rows, sizes, time left (no download)
 crowdrl extract                               # -> data/raw/** parquet (CRSP, Compustat, CCM, 13F, MF, IID)
 crowdrl extract --only taq --years 2010 2011  # a subset; --force re-downloads files already done
+crowdrl extract --workers 6                   # files pulled at the same time (default 4; WRDS caps connections per user)
 crowdrl build-features                        # factors, trade vectors, IMM crowd filter, forecasts, Gate A
 ```
 
