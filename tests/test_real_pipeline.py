@@ -60,3 +60,31 @@ def test_pipeline_runs_on_mixed_old_and_new_extracts(tmp_path):
            "factors": ["momentum", "value", "reversal", "low_risk"], "kappa0": {"momentum": 1500}}
     res = build_features(cfg, tmp_path / "raw", tmp_path / "feat", verbose=False)
     assert res["meta"]["n_permnos"] == 60
+
+
+def test_crowd_capital_is_credible_with_size_tilted_13f(tmp_path):
+    """Institutions hold ~70% of each stock pro rata to size and momentum tilts to large caps (as in
+    2021-22). Without a size control the 13F anchor reads passive money as trillions of factor capital."""
+    make_fake_wrds(tmp_path / "raw", n_stocks=150, kappa_mom=3000.0)
+    cfg = {"sample": {"start": "2010-06-01", "end": "2013-12-31"},
+           "universe": {"top_n": 3000, "min_price": 1.0, "min_age_days": 100},
+           "factors": ["momentum", "reversal", "low_risk"],
+           "kappa0": {"momentum": 1500, "reversal": 500, "low_risk": 500}}
+    res = build_features(cfg, tmp_path / "raw", tmp_path / "feat", verbose=False)
+    k = pd.read_parquet(tmp_path / "feat" / "kappa_mean.parquet")
+    assert k["momentum"].iloc[0] == 1500                       # starts at the prior, not at an anchor reading
+    assert abs(k["momentum"].iloc[-1] / 3000 - 1) < 0.15       # planted capital recovered
+    assert k[["reversal", "low_risk"]].iloc[63:].abs().max().max() < 150  # zero-capital strategies settle near 0
+    assert res["meta"]["valid"], res["meta"]["validity_issues"]
+    assert res["gate_a"]["sqrt"]["gate_A_passed"]
+
+
+def test_short_sample_is_flagged_not_valid(tmp_path):
+    make_fake_wrds(tmp_path / "raw", n_stocks=60, kappa_mom=3000.0)
+    cfg = {"sample": {"start": "2012-01-01", "end": "2013-12-31"},
+           "universe": {"top_n": 3000, "min_price": 1.0, "min_age_days": 100},
+           "factors": ["momentum", "value"], "kappa0": {"momentum": 1500, "value": 500}}
+    res = build_features(cfg, tmp_path / "raw", tmp_path / "feat", verbose=False)
+    assert not res["meta"]["valid"]
+    assert any("value: only" in m for m in res["meta"]["validity_issues"])
+    assert res["gate_a"]["sqrt"]["decision"].startswith("NOT VALID")

@@ -14,7 +14,7 @@ def default_profile(S: int = 4, decay: float = 0.6) -> np.ndarray:
 
 
 def estimate_profile(order_imbalance: np.ndarray, trade_vec: np.ndarray, formation: np.ndarray,
-                     S: int = 4, min_events: int = 3) -> np.ndarray:
+                     S: int = 4, min_events: int = 3, shrink_events: float = 12.0) -> np.ndarray:
     """Estimate omega by regressing OI_{t+s} on d_t cross-sectionally, event by event.
 
     order_imbalance: (T, N) signed dollar order imbalance (NaN = missing, dropped)
@@ -46,4 +46,9 @@ def estimate_profile(order_imbalance: np.ndarray, trade_vec: np.ndarray, formati
     slopes = np.maximum(slopes / np.maximum(counts, 1), 0.0)
     if slopes.sum() <= 0:
         return default_profile(S)
-    return slopes / slopes.sum()
+    est = slopes / slopes.sum()
+    # with few formation events the estimate is mostly noise: shrink toward the default profile
+    n = counts.min()
+    lam = n / (n + shrink_events)
+    w = lam * est + (1 - lam) * default_profile(S)
+    return w / w.sum()

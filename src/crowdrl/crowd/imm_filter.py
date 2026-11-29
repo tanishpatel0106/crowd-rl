@@ -53,8 +53,8 @@ class IMMFilter:
         self.innovations: list[np.ndarray] = []   # standardised innovations (filter health)
 
     # ---- one day ---------------------------------------------------------
-    def step(self, measurements: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None):
-        """measurements: list of (H (m,2K), z (m,), R (m,) or (m,m))."""
+    def step(self, measurements: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None, r_scale: float = 1.0):
+        """measurements: list of (H (m,2K), z (m,), R (m,) or (m,m)); every R is multiplied by r_scale."""
         st = self.state
         # 1) mixing
         c = self.Pi.T @ st.prob                   # predicted regime probs
@@ -74,7 +74,7 @@ class IMMFilter:
             if measurements:
                 H = np.vstack([h for h, _, _ in measurements])
                 z = np.concatenate([zz for _, zz, _ in measurements])
-                R = _block_diag([np.diag(r) if np.ndim(r) == 1 else r for _, _, r in measurements])
+                R = r_scale * _block_diag([np.diag(r) if np.ndim(r) == 1 else r for _, _, r in measurements])
                 S = H @ P @ H.T + R
                 nu = z - H @ m
                 Kg = np.linalg.solve(S, H @ P).T

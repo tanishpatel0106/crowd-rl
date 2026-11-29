@@ -159,7 +159,8 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         inst = s.groupby(["rdate", "permno"])["dollars"].sum().unstack()
         held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()}
         avail = pd.Series(inst.index + pd.Timedelta(days=45), index=inst.index)
-        anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)))
+        size_q = me.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
+        anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)), size=size_q)
         log(f"13F anchors: {len(anchors)} quarters  [{_lap()}]")
 
     # ---------------- execution profile (estimated on the first third, then frozen)
@@ -173,14 +174,16 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     else:
         omega = default_profile()
     log(f"execution profile omega = {np.round(omega, 3).tolist()}")
+    # prior capital ($M) from the config sets the filter's starting point AND the scale of its uncertainty;
+    # 13F anchors enter only as measurements (never as the starting value)
     kappa0 = np.array([cfg.get("kappa0", {}).get(k, 1000.0) for k in names_f], float)
-    if anchors is not None and len(anchors):
-        a0 = anchors.iloc[0]
-        kappa0 = np.array([max(a0.get(f"kappa_{k}", np.nan), 1.0) if np.isfinite(a0.get(f"kappa_{k}", np.nan)) else kappa0[i]
-                           for i, k in enumerate(names_f)])
     log(f"crowd filter over {len(dates)} days ...")
-    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose)
-    log(f"crowd filter done  [{_lap()}]")
+    size = me.shift(1).reindex(index=dates, columns=cols)
+    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose, size=size)
+    log(f"crowd filter done; measurement-noise scale {res['r_scale'].iloc[-1]:.2f}  [{_lap()}]")
+    diag, issues = _diagnostics(res, factors, dates, names_f, kappa0, anchors)
+    for msg in issues:
+        log("WARNING:", msg)
 
     # ---------------- write features
     res["kappa_mean"].to_parquet(out / "kappa_mean.parquet")
@@ -202,13 +205,52 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     for tr in ["linear", "sqrt"]:
         panel = build_panel(ret_oc.reindex(index=dates, columns=cols), oi, qh0, V, controls={"vol": sigma}, transform=tr)
         gate[tr] = gate_a(panel, split, control_cols=["vol"])
+        gate[tr]["valid"] = not issues
+        gate[tr]["validity_issues"] = issues
+        if issues:
+            gate[tr]["decision"] = "NOT VALID: crowd estimates failed the checks above - not a finding either way"
         log(f"Gate A ({tr}):", gate[tr]["decision"], "| OOS b2 =", round(gate[tr]["out_of_sample"]["q_v"]["coef"], 6),
             "t =", round(gate[tr]["out_of_sample"]["q_v"]["t"], 2))
     (out / "gate_a.json").write_text(json.dumps(gate, indent=1, default=str))
     meta = {"factors": names_f, "omega": omega.tolist(), "n_days": len(dates), "n_permnos": len(cols),
-            "filter_innovation_var": float(np.var(res["innovations"])) if len(res["innovations"]) else None}
+            "kappa_prior": dict(zip(names_f, kappa0.tolist())), **diag, "valid": not issues, "validity_issues": issues}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     return {"gate_a": gate, "meta": meta}
+
+
+def _diagnostics(res, factors, dates, names_f, kappa0, anchors, min_formations: int = 8):
+    """Checks that decide whether the crowd estimates (and therefore Gate A) can be interpreted."""
+    k = res["kappa_mean"]
+    by_day = [z for z in res["innovations_by_day"] if len(z)]
+    late = np.concatenate(by_day[len(by_day) // 2:]) if by_day else np.zeros(0)
+    diag = {
+        "formations_in_sample": {n: int(factors[n]["formation"].reindex(dates).fillna(False).sum()) for n in names_f},
+        "kappa_last": {n: round(float(k[n].iloc[-1]), 1) for n in names_f},
+        # negative beyond two posterior s.d. (a strategy with ~zero capital legitimately hovers around 0)
+        "kappa_share_days_significantly_negative": {
+            n: round(float((k[n] < -2 * np.sqrt(res["kappa_var"][n].clip(lower=0))).mean()), 3) for n in names_f},
+        "kappa_max_abs_over_prior": {n: round(float(k[n].abs().max() / max(kappa0[i], 1e-9)), 2) for i, n in enumerate(names_f)},
+        "daily_readings": {n: int(res["readings"][f"beta_{n}"].notna().sum()) for n in names_f},
+        "anchors_13f": int(len(anchors)) if anchors is not None else 0,
+        "measurement_noise_scale": round(float(res["r_scale"].iloc[-1]), 3),
+        "filter_innovation_var": round(float(np.var(late)), 3) if len(late) else None,
+    }
+    issues = []
+    for n, c in diag["formations_in_sample"].items():
+        if c < min_formations:
+            issues.append(f"{n}: only {c} formation dates in the sample (need >= {min_formations}); its capital is not "
+                          f"identified - use a longer sample or drop it from `factors`")
+    for n, v in diag["kappa_share_days_significantly_negative"].items():
+        if v > 0.05:
+            issues.append(f"{n}: filtered capital significantly negative (beyond 2 s.d.) on {v:.0%} of days - "
+                          f"the crowd regressions are misspecified for this factor")
+    for n, v in diag["kappa_max_abs_over_prior"].items():
+        if v > 50:
+            issues.append(f"{n}: filtered capital reached {v:.0f}x its prior - estimates are not credible")
+    iv = diag["filter_innovation_var"]
+    if iv is not None and not (0.5 <= iv <= 2.0):
+        issues.append(f"filter innovation variance {iv:.2f} outside 0.5-2.0 (filter miscalibrated)")
+    return diag, issues
 
 
 def _fip_daily(holdings: pd.DataFrame, flows: pd.DataFrame, dates, cols, psi: float) -> pd.DataFrame:

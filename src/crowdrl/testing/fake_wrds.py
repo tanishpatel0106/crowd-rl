@@ -30,6 +30,10 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     V = 60.0 * np.exp(0.8 * rng.standard_normal(N))           # $M ADV
     mkt = 0.009 * rng.standard_normal(T)
     base = mkt[:, None] * rng.uniform(0.7, 1.3, N) + sigma * 0.8 * rng.standard_normal((T, N))
+    # size tilt (large caps drift up) so momentum's long leg leans to large caps, as in 2021-22 data;
+    # this is what makes passive, cap-weighted 13F money look like factor capital if size is not controlled
+    zlogV = (np.log(V) - np.log(V).mean()) / np.log(V).std()
+    base = base + 0.0006 * zlogV[None, :]
     # Sequential simulation: the crowd forms its 12-1 momentum portfolio on OBSERVED (post-impact)
     # returns, exactly as the pipeline will recompute it.
     omega = default_profile()
@@ -115,7 +119,10 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     for d in qe:
         t = dates.searchsorted(d) - 1
         hv = held.iloc[t].values
-        dollars = 0.2 * V * 20 + kappa_mom * hv * (1 + 0.05 * rng.standard_normal())
+        me_t = prc[t] * shrout / 1e3                                # $M market cap
+        # institutions hold ~70% of each stock pro rata to size (passive / benchmark money) plus the
+        # momentum crowd's long leg (13F is long-only)
+        dollars = 0.7 * me_t * (1 + 0.05 * rng.standard_normal(N)) + kappa_mom * np.maximum(hv, 0)
         for i, p in enumerate(permnos):
             sh = max(dollars[i], 0.1) * 1e6 / prc[t, i]
             for mg, frac in [(101, 0.5), (102, 0.3), (103, 0.2)]:      # several managers per stock

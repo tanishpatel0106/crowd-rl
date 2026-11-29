@@ -237,8 +237,8 @@ def cmd_demo_real(args):
     print(f"fake WRDS written to {raw} (NOT real data); planted momentum capital = {info['kappa_mom']}")
     cfg = {"sample": {"start": "2010-06-01", "end": "2013-12-31"},
            "universe": {"top_n": 3000, "min_price": 1.0, "min_age_days": 100},
-           "factors": ["momentum", "value", "reversal", "low_risk"],
-           "kappa0": {"momentum": 1500, "value": 500, "reversal": 300, "low_risk": 300}}
+           "factors": ["momentum", "reversal", "low_risk"],      # value has too few June formations in 3.5 years
+           "kappa0": {"momentum": 1500, "reversal": 500, "low_risk": 500}}
     build_features(cfg, raw, out)
     import pandas as pd
 
