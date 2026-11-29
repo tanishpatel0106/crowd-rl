@@ -16,12 +16,10 @@ def _ols_cluster(y, X, groups):
     beta, *_ = np.linalg.lstsq(X, y, rcond=None)
     e = y - X @ beta
     XtX_inv = np.linalg.pinv(X.T @ X)
-    meat = np.zeros((X.shape[1], X.shape[1]))
-    for g in np.unique(groups):
-        m = groups == g
-        s = X[m].T @ e[m]
-        meat += np.outer(s, s)
-    G = len(np.unique(groups))
+    codes, uniq = pd.factorize(groups)
+    S = pd.DataFrame(X * e[:, None]).groupby(codes).sum().to_numpy()   # per-cluster score sums
+    meat = S.T @ S
+    G = len(uniq)
     n, k = X.shape
     adj = G / max(G - 1, 1) * (n - 1) / max(n - k, 1)
     cov = adj * XtX_inv @ meat @ XtX_inv

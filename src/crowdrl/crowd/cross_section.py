@@ -47,14 +47,23 @@ def daily_kappa_readings(oi: np.ndarray, regressors: np.ndarray, controls: np.nd
     it carries no information and is excluded rather than estimated as zero.
     """
     K = regressors.shape[1]
-    active = np.nanmax(np.abs(regressors), axis=0) > min_abs
     beta = np.full(K, np.nan)
     se = np.full(K, np.nan)
+    ok = np.isfinite(oi) & np.isfinite(regressors).all(1)
+    if weights is not None:
+        ok &= np.isfinite(weights) & (weights > 0)
+    if ok.sum() == 0:
+        return beta, se, np.zeros(K, bool)
+    # a regressor that is zero on every usable row today carries no information: exclude it
+    active = np.abs(regressors[ok]).max(axis=0) > min_abs
     if not active.any():
         return beta, se, active
     X = regressors[:, active]
     if controls is not None:
-        X = np.concatenate([X, controls], axis=1)
+        C = np.where(np.isfinite(controls), controls, 0.0)
+        keep = np.abs(C[ok]).max(axis=0) > 0          # an all-zero control would make the fit singular
+        if keep.any():
+            X = np.concatenate([X, C[:, keep]], axis=1)
     b, s, _ = wls(oi, X, weights)
     if b is None:
         return beta, se, np.zeros(K, bool)

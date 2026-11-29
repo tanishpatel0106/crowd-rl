@@ -9,16 +9,23 @@ import pandas as pd
 
 
 def cusip_to_permno(df: pd.DataFrame, names: pd.DataFrame, date_col: str = "rdate") -> pd.DataFrame:
-    """Attach permno to rows with an 8-digit `cusip` valid on `date_col`. Unmatched rows are dropped
-    and counted in df.attrs['unmatched']."""
-    n = names.dropna(subset=["ncusip"])[["permno", "ncusip", "namedt", "nameendt"]].copy()
-    n["ncusip"] = n["ncusip"].str[:8]
+    """Attach an int64 permno to rows whose 8-digit `cusip` is a CRSP name valid on `date_col`.
+
+    Rows with no CRSP match (ETFs, ADRs, preferreds, bonds in 13F) are dropped; their count is in
+    out.attrs['unmatched'].  If one CUSIP maps to two permnos on the same date, the first is kept.
+    """
+    n = names.dropna(subset=["ncusip", "permno"])[["permno", "ncusip", "namedt", "nameendt"]].copy()
+    n["ncusip"] = n["ncusip"].astype(str).str[:8]
+    n["nameendt"] = n["nameendt"].fillna(pd.Timestamp("2099-12-31"))
     d = df.copy()
     d["cusip8"] = d["cusip"].astype(str).str[:8]
-    m = d.merge(n, left_on="cusip8", right_on="ncusip", how="left")
-    ok = (m[date_col] >= m["namedt"]) & (m[date_col] <= m["nameendt"])
-    out = m[ok].drop(columns=["ncusip", "namedt", "nameendt", "cusip8"])
-    out.attrs["unmatched"] = int(len(d) - out.drop_duplicates(subset=list(df.columns)).shape[0])
+    d["_row"] = range(len(d))
+    m = d.merge(n, left_on="cusip8", right_on="ncusip", how="inner")
+    m = m[(m[date_col] >= m["namedt"]) & (m[date_col] <= m["nameendt"])]
+    m = m.drop_duplicates("_row")
+    out = m.drop(columns=["ncusip", "namedt", "nameendt", "cusip8", "_row"])
+    out["permno"] = out["permno"].astype("int64")
+    out.attrs["unmatched"] = int(len(d) - len(out))
     return out
 
 

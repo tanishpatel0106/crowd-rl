@@ -82,8 +82,15 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     names = pd.DataFrame({"permno": permnos, "namedt": pd.Timestamp("1990-01-01"), "nameendt": pd.Timestamp("2099-12-31"),
                           "shrcd": 11, "exchcd": 1, "siccd": 3000, "ncusip": [f"{p:08d}" for p in permnos],
                           "ticker": [f"T{p}" for p in permnos], "comnam": [f"FAKE CO {p}" for p in permnos]})
+    # like CRSP: a third of firms have a name-history break (same CUSIP, two validity spans)
+    brk = names.iloc[: N // 3].copy()
+    names.loc[: N // 3 - 1, "nameendt"] = pd.Timestamp("2011-03-31")
+    brk["namedt"] = pd.Timestamp("2011-04-01")
+    brk["comnam"] = brk["comnam"] + " INC"
+    names = pd.concat([names, brk], ignore_index=True)
     w(names, "crsp", "dsenames")
-    w(pd.DataFrame({"permno": [permnos[-1]], "dlstdt": [dates[-30]], "dlret": [-0.3], "dlstcd": [500]}), "crsp", "dsedelist")
+    w(pd.DataFrame({"permno": [permnos[-1], permnos[-2]], "dlstdt": [dates[-30], dates[-1] + pd.Timedelta(days=400)],
+                    "dlret": [-0.3, np.nan], "dlstcd": [500, 551]}), "crsp", "dsedelist")   # NaN dlret, as in CRSP
     w(pd.DataFrame({"date": dates, "vwretd": mkt, "ewretd": mkt}), "crsp", "dsi")
     # Compustat: annual, Dec fiscal year
     fy = []
@@ -96,8 +103,11 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
                        "ib": be0 * 0.1})
             be0 *= np.exp(0.1 * rng.standard_normal())
     w(pd.DataFrame(fy), "compustat", "funda")
-    w(pd.DataFrame({"gvkey": [f"G{p}" for p in permnos], "permno": permnos, "linktype": "LC", "linkprim": "P",
-                    "linkdt": pd.Timestamp("1990-01-01"), "linkenddt": pd.Timestamp("2099-12-31")}), "compustat", "ccm")
+    ccm = pd.DataFrame({"gvkey": [f"G{p}" for p in permnos], "permno": permnos.astype(float), "linktype": "LC",
+                        "linkprim": "P", "linkdt": pd.Timestamp("1990-01-01"), "linkenddt": pd.Timestamp("2099-12-31")})
+    ccm.loc[len(ccm)] = {"gvkey": "GX", "permno": np.nan, "linktype": "LU", "linkprim": "P",
+                         "linkdt": pd.Timestamp("1990-01-01"), "linkenddt": pd.NaT}   # unlinked row, open-ended link
+    w(ccm, "compustat", "ccm")
     # 13F: institutional dollars = passive base + momentum crowd holdings
     held = mom["held"]
     qe = pd.date_range(start, end, freq="QE")
@@ -107,9 +117,11 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
         hv = held.iloc[t].values
         dollars = 0.2 * V * 20 + kappa_mom * hv * (1 + 0.05 * rng.standard_normal())
         for i, p in enumerate(permnos):
-            rows.append({"mgrno": 1, "rdate": d, "fdate": d, "cusip": f"{p:08d}", "shares": max(dollars[i], 0.1) * 1e6 / prc[t, i]})
-            if dollars[i] < 0.1:  # negative crowd dollars: 13F is long-only - show as reduced long holdings
-                pass
+            sh = max(dollars[i], 0.1) * 1e6 / prc[t, i]
+            for mg, frac in [(101, 0.5), (102, 0.3), (103, 0.2)]:      # several managers per stock
+                rows.append({"mgrno": mg, "rdate": d, "fdate": d, "cusip": f"{p:08d}", "shares": frac * sh})
+        for j in range(40):                                            # securities not in CRSP (ETFs, ADRs, ...)
+            rows.append({"mgrno": 101, "rdate": d, "fdate": d, "cusip": f"9{j:07d}", "shares": 1e5})
     s34 = pd.DataFrame(rows)
     s34["date_available"] = s34["rdate"] + pd.Timedelta(days=45)
     w(s34, "tfn", "s34", "year=all")
@@ -138,6 +150,9 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
             for p in names_f:
                 hold.append({"crsp_portno": f + 1000, "report_dt": d, "eff_dt": d + pd.Timedelta(days=30), "permno": p,
                              "nbr_shares": 1e5, "market_val": rng.uniform(1, 20) * 1e6})
+            for _ in range(5):                                         # bonds/cash/foreign: no permno in CRSP MF
+                hold.append({"crsp_portno": f + 1000, "report_dt": d, "eff_dt": d + pd.Timedelta(days=30),
+                             "permno": np.nan, "nbr_shares": 1e5, "market_val": 5e6})
     h = pd.DataFrame(hold)
     h["date_available"] = h["eff_dt"]
     w(h, "mf", "holdings", "year=all")
@@ -146,6 +161,9 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
                         "oi_dollar": (oi * 1e6).ravel(), "dollar_vol": (np.repeat(V[None], T, 0) * 1e6).ravel()})
     miss = rng.random(len(iid)) < 0.01      # 1% missing stock-days: must be dropped, not zero-filled
     iid = iid[~miss]
+    extra = pd.DataFrame({"date": np.repeat(dates.values, 5), "permno": np.tile(np.arange(99901, 99906), T),
+                          "oi_dollar": 1e5, "dollar_vol": 1e7})            # linked symbols outside the CRSP sample
+    iid = pd.concat([iid, extra], ignore_index=True)
     for y in sorted(set(dates.year)):
         w(iid[pd.DatetimeIndex(iid["date"]).year == y], "taq_iid", f"year={y}")
     return {"files": out, "kappa_mom": kappa_mom,

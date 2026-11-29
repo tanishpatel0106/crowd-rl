@@ -144,10 +144,15 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     s34 = _read(raw / "tfn", "s34")
     if s34 is not None and len(factors):
         s34 = s34[(s34["rdate"] >= start - pd.Timedelta(days=200)) & (s34["rdate"] <= end)]
-        log(f"13F: {len(s34):,} holdings rows in window ...")
-        s = cusip_to_permno(s34, names, "rdate")
-        s = s[s["permno"].isin(cols)]
+        log(f"13F: {len(s34):,} manager holdings in window; totalling per security and quarter ...")
+        agg = s34.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
+        s = cusip_to_permno(agg, names, "rdate")
+        log(f"13F: {len(agg):,} security-quarters, {len(s):,} linked to CRSP "
+            f"({s.attrs.get('unmatched', 0):,} not in CRSP: ETFs, ADRs, etc.)")
+        s = s[s["permno"].isin(cols)].copy()
+        s["permno"] = s["permno"].astype("int64")
         pr = prc.stack().rename("prc").reset_index()
+        pr["permno"] = pr["permno"].astype("int64")
         s = pd.merge_asof(s.sort_values("rdate"), pr.sort_values("date"), left_on="rdate", right_on="date",
                           by="permno", direction="backward")
         s["dollars"] = s["shares"] * s["prc"] / 1e6
