@@ -61,3 +61,17 @@ def test_interrupted_write_is_not_done(tmp_path):
     t.out.parent.mkdir(parents=True)
     (t.out.parent / "part.parquet.tmp").write_bytes(b"partial")
     assert t.status() == "missing"
+
+
+def test_existing_files_without_fingerprint_are_kept(tmp_path):
+    import pandas as pd
+
+    eng = _engine(tmp_path)
+    ts = _tasks(tmp_path / "raw")
+    for x in ts:
+        x.out.parent.mkdir(parents=True)
+        pd.DataFrame({"permno": [1, 2]}).to_parquet(x.out)
+    assert [x.status() for x in ts] == ["done", "done"]
+    r = plan.run(ts, engine=eng, show_progress=False)
+    assert r["pulled"] == 0 and r["skipped"] == 2
+    assert ts[0].meta()["adopted"] and ts[0].meta()["rows"] == 2

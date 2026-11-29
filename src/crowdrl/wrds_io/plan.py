@@ -54,11 +54,24 @@ class Task:
     def status(self) -> str:
         if not self.out.exists():
             return "missing"
+        if not self.meta_path.exists():
+            return "done"            # downloaded before fingerprints existed: keep it, never re-pull
         try:
             meta = json.loads(self.meta_path.read_text())
         except (OSError, ValueError):
-            return "stale"
+            return "done"
         return "done" if meta.get("fingerprint") == self.fingerprint() else "stale"
+
+    def adopt(self) -> None:
+        """Record a fingerprint for a file that was downloaded before fingerprints existed."""
+        if not self.out.exists() or self.meta_path.exists():
+            return
+        import pyarrow.parquet as pq
+
+        rows = pq.ParquetFile(self.out).metadata.num_rows
+        self.meta_path.write_text(json.dumps({"fingerprint": self.fingerprint(), "rows": int(rows), "adopted": True,
+                                              "sql": " ".join(self.sql.split()), "params": self.params}, indent=1,
+                                             default=str))
 
     def meta(self) -> dict:
         try:
@@ -84,6 +97,8 @@ def _fmt_bytes(n: float) -> str:
 
 def print_status(tasks: list[Task]) -> dict:
     """Table of every planned file, grouped, without contacting WRDS."""
+    for t in tasks:
+        t.adopt()
     groups: dict[str, list[Task]] = {}
     for t in tasks:
         groups.setdefault(t.group, []).append(t)
@@ -133,6 +148,8 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
         from .connect import engine as make_engine
 
         engine = make_engine()
+    for t in tasks:
+        t.adopt()
     pending = [t for t in tasks if force or t.status() != "done"]
     skipped = len(tasks) - len(pending)
     print(f"{len(tasks)} files planned: {skipped} already done (skipped), {len(pending)} to pull"
