@@ -189,26 +189,33 @@ def cmd_wrds_describe(args):
 
 
 def cmd_extract(args):
-    from .wrds_io import extract_13f, extract_compustat, extract_crsp, extract_mutual_funds, extract_taq_indicators
+    from .wrds_io import extract_13f, extract_compustat, extract_crsp, extract_mutual_funds, extract_taq_indicators, plan
 
     cfg = _wrds_cfg(args.config)
     raw = Path(args.raw)
     s, e = cfg["sample"]["start_year"], cfg["sample"]["end_year"]
     t = cfg["tables"]
     steps = args.only or ["crsp", "compustat", "13f", "mf", "taq"]
+    tasks = []
     if "crsp" in steps:
-        extract_crsp.extract_names_and_delist(raw / "crsp", t)
-        extract_crsp.extract_index_returns(raw / "crsp", s - 2, e, t)
-        extract_crsp.extract_daily(raw / "crsp", s - 2, e, t)
+        tasks += extract_crsp.tasks(raw / "crsp", s - 2, e, t)
     if "compustat" in steps:
-        extract_compustat.extract_funda(raw / "compustat", s - 3, e, t)
-        extract_compustat.extract_ccm(raw / "compustat", t)
+        tasks += extract_compustat.tasks(raw / "compustat", s - 3, e, t)
     if "13f" in steps:
-        extract_13f.extract_s34(raw / "tfn", s - 1, e, t)
+        tasks += extract_13f.tasks(raw / "tfn", s - 1, e, t)
     if "mf" in steps:
-        extract_mutual_funds.extract_mf(raw, s - 1, e, t)
+        tasks += extract_mutual_funds.tasks(raw, s - 1, e, t)
     if "taq" in steps:
-        extract_taq_indicators.extract_iid(raw, s, e, cfg["taq_iid"])
+        tasks += extract_taq_indicators.tasks(raw, s, e, cfg["taq_iid"])
+    if args.years:
+        keep = {str(y) for y in args.years}
+        tasks = [x for x in tasks if x.label in keep]
+    if args.status:
+        plan.print_status(tasks)
+        return
+    res = plan.run(tasks, force=args.force)
+    if res["failed"]:
+        sys.exit(1)
 
 
 def cmd_build_features(args):
@@ -299,6 +306,9 @@ def main(argv=None):
     s.add_argument("--config", default=wcfg)
     s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
     s.add_argument("--only", nargs="*", choices=["crsp", "compustat", "13f", "mf", "taq"])
+    s.add_argument("--years", nargs="*", type=int, help="limit yearly files to these years")
+    s.add_argument("--status", action="store_true", help="show what is done / stale / missing; downloads nothing")
+    s.add_argument("--force", action="store_true", help="re-download even files that are already done")
     s.set_defaults(fn=cmd_extract)
     s = sub.add_parser("build-features")
     s.add_argument("--config", default=wcfg)

@@ -1,0 +1,194 @@
+"""Resumable, cached WRDS extraction with status and progress.
+
+Every output file is one `Task`: a SQL query, its parameters, an optional
+post-processing step, and the parquet path it writes.  Next to each file a
+`<file>.query.json` records a fingerprint of the query that produced it.
+
+    done     file exists and its fingerprint matches -> skipped
+    stale    file exists but the query changed (e.g. you edited a column mapping) -> re-pulled
+    missing  not extracted yet -> pulled
+
+Files are written to `<file>.tmp` and renamed when complete, so an interrupted
+run never leaves a half-written file that looks done: just run it again.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import pandas as pd
+
+POST_VERSION = "1"   # bump when a post-processing function changes what it writes
+
+
+@dataclass
+class Task:
+    group: str                       # e.g. "crsp.dsf"
+    label: str                       # e.g. "2010"
+    out: Path                        # parquet file
+    sql: str
+    params: dict = field(default_factory=dict)
+    post: Callable[[pd.DataFrame], pd.DataFrame] | None = None
+    count: bool = True               # run count(*) first for a row-level progress bar
+
+    @property
+    def name(self) -> str:
+        return f"{self.group} {self.label}".strip()
+
+    @property
+    def meta_path(self) -> Path:
+        return self.out.with_name(self.out.name + ".query.json")
+
+    def fingerprint(self) -> str:
+        h = hashlib.sha256()
+        h.update(" ".join(self.sql.split()).encode())
+        h.update(json.dumps(self.params, sort_keys=True, default=str).encode())
+        h.update(((self.post.__qualname__ if self.post else "") + POST_VERSION).encode())
+        return h.hexdigest()[:16]
+
+    def status(self) -> str:
+        if not self.out.exists():
+            return "missing"
+        try:
+            meta = json.loads(self.meta_path.read_text())
+        except (OSError, ValueError):
+            return "stale"
+        return "done" if meta.get("fingerprint") == self.fingerprint() else "stale"
+
+    def meta(self) -> dict:
+        try:
+            return json.loads(self.meta_path.read_text())
+        except (OSError, ValueError):
+            return {}
+
+
+def _fmt_dur(s: float) -> str:
+    s = int(max(s, 0))
+    h, r = divmod(s, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+def _fmt_bytes(n: float) -> str:
+    for u in ["B", "KB", "MB", "GB"]:
+        if n < 1024:
+            return f"{n:.0f}{u}" if u == "B" else f"{n:.1f}{u}"
+        n /= 1024
+    return f"{n:.1f}TB"
+
+
+def print_status(tasks: list[Task]) -> dict:
+    """Table of every planned file, grouped, without contacting WRDS."""
+    groups: dict[str, list[Task]] = {}
+    for t in tasks:
+        groups.setdefault(t.group, []).append(t)
+    tot = {"done": 0, "stale": 0, "missing": 0}
+    print(f"{'table':<26}{'done':>6}{'stale':>7}{'missing':>9}{'rows':>14}{'size':>10}   missing / stale")
+    for g, ts in groups.items():
+        st = [t.status() for t in ts]
+        c = {k: st.count(k) for k in tot}
+        for k in tot:
+            tot[k] += c[k]
+        rows = sum(t.meta().get("rows", 0) for t, s in zip(ts, st) if s == "done")
+        size = sum(t.out.stat().st_size for t, s in zip(ts, st) if s == "done")
+        todo = [t.label or "all" for t, s in zip(ts, st) if s != "done"]
+        todo_s = ", ".join(todo[:8]) + (f" (+{len(todo) - 8} more)" if len(todo) > 8 else "")
+        print(f"{g:<26}{c['done']:>6}{c['stale']:>7}{c['missing']:>9}{rows:>14,}{_fmt_bytes(size):>10}   {todo_s}")
+    n = len(tasks)
+    print(f"\n{tot['done']}/{n} files done, {tot['stale']} stale, {tot['missing']} missing.")
+    hist = [t.meta().get("seconds") for t in tasks if t.status() == "done" and t.meta().get("seconds")]
+    left = tot["stale"] + tot["missing"]
+    if hist and left:
+        print(f"Rough time left at past speed: {_fmt_dur(sum(hist) / len(hist) * left)} "
+              f"(average {_fmt_dur(sum(hist) / len(hist))} per file).")
+    return tot
+
+
+def _read_chunks(conn, sql, params, total, bar_factory, chunksize=200_000):
+    import sqlalchemy as sa
+
+    parts = []
+    with bar_factory(total) as bar:
+        res = conn.execution_options(stream_results=True).execute(sa.text(sql), params)
+        cols = list(res.keys())
+        while True:
+            rows = res.fetchmany(chunksize)
+            if not rows:
+                break
+            parts.append(pd.DataFrame(rows, columns=cols))
+            bar.update(len(rows))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
+
+
+def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool = True) -> dict:
+    """Execute pending tasks with an overall progress bar (files, ETA) and a per-file row bar."""
+    from tqdm import tqdm
+
+    if engine is None:
+        from .connect import engine as make_engine
+
+        engine = make_engine()
+    pending = [t for t in tasks if force or t.status() != "done"]
+    skipped = len(tasks) - len(pending)
+    print(f"{len(tasks)} files planned: {skipped} already done (skipped), {len(pending)} to pull"
+          + (" (--force)" if force else "") + ".", flush=True)
+    if not pending:
+        return {"pulled": 0, "skipped": skipped, "failed": []}
+    failed = []
+    t_start = time.time()
+    overall = tqdm(total=len(pending), unit="file", position=0, dynamic_ncols=True, disable=not show_progress,
+                   bar_format="{desc} {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} files [{elapsed}<{remaining}]")
+    try:
+        with engine.connect() as conn:
+            for i, t in enumerate(pending):
+                overall.set_description_str(f"[{i + 1}/{len(pending)}] {t.name:<24}")
+                t0 = time.time()
+                try:
+                    total = None
+                    if t.count:
+                        import sqlalchemy as sa
+
+                        total = conn.execute(sa.text(f"select count(*) from ({t.sql}) q"), t.params).scalar()
+                    bar = lambda n: tqdm(total=n, unit="row", unit_scale=True, position=1, leave=False,
+                                         dynamic_ncols=True, disable=not show_progress, desc=f"  {t.name}")
+                    df = _read_chunks(conn, t.sql, t.params, total, bar)
+                    if t.post is not None:
+                        df = t.post(df)
+                    t.out.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = t.out.with_name(t.out.name + ".tmp")
+                    df.to_parquet(tmp, index=False)
+                    os.replace(tmp, t.out)
+                    dt = time.time() - t0
+                    t.meta_path.write_text(json.dumps({"fingerprint": t.fingerprint(), "rows": int(len(df)),
+                                                       "seconds": round(dt, 1), "sql": " ".join(t.sql.split()),
+                                                       "params": t.params,
+                                                       "extracted_at": pd.Timestamp.now().isoformat(timespec="seconds")},
+                                                      indent=1, default=str))
+                    overall.write(f"  done    {t.name:<26}{len(df):>12,} rows  {_fmt_dur(dt):>7}")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:  # noqa: BLE001 - report and continue with the remaining files
+                    failed.append((t.name, str(e).splitlines()[0][:200]))
+                    overall.write(f"  FAILED  {t.name:<26}{str(e).splitlines()[0][:120]}")
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                overall.update(1)
+    except KeyboardInterrupt:
+        overall.close()
+        print("\nInterrupted. Finished files are kept; run the same command again to resume.")
+        raise SystemExit(130)
+    overall.close()
+    print(f"\nPulled {len(pending) - len(failed)} files in {_fmt_dur(time.time() - t_start)}; "
+          f"{skipped} skipped; {len(failed)} failed.")
+    for name, err in failed:
+        print(f"  {name}: {err}")
+    if failed:
+        print("Fix the cause and run the same command again: only the failed files are pulled.")
+    return {"pulled": len(pending) - len(failed), "skipped": skipped, "failed": failed}

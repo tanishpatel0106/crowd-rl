@@ -9,7 +9,7 @@ description = "Co-impact-aware reinforcement learning for portfolio rebalancing"
 requires-python = ">=3.10"
 dependencies = [
   "numpy", "scipy", "pandas", "pyarrow", "torch", "cvxpy", "cvxpylayers",
-  "pyyaml", "scikit-learn", "matplotlib",
+  "pyyaml", "scikit-learn", "matplotlib", "tqdm",
 ]
 
 [project.optional-dependencies]

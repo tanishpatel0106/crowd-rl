@@ -1,0 +1,63 @@
+"""Cached, resumable extraction: skip done files, re-pull stale ones, keep going past failures."""
+import sqlalchemy as sa
+
+from crowdrl.wrds_io import plan
+from crowdrl.wrds_io.plan import Task
+
+
+def _engine(tmp_path):
+    eng = sa.create_engine(f"sqlite:///{tmp_path / 'wrds.db'}")
+    with eng.begin() as c:
+        c.execute(sa.text("create table dsf (permno int, date text, ret real)"))
+        for y in (2010, 2011):
+            for i in range(50):
+                c.execute(sa.text("insert into dsf values (:p, :d, :r)"), {"p": i, "d": f"{y}-06-01", "r": 0.01})
+    return eng
+
+
+def _tasks(root, cols="permno, date, ret"):
+    return [Task("crsp.dsf", str(y), root / f"year={y}" / "part.parquet",
+                 f"select {cols} from dsf where date between :a and :b", {"a": f"{y}-01-01", "b": f"{y}-12-31"})
+            for y in (2010, 2011)]
+
+
+def test_skip_stale_force_and_resume(tmp_path, capsys):
+    eng = _engine(tmp_path)
+    root = tmp_path / "raw"
+    ts = _tasks(root)
+    assert [t.status() for t in ts] == ["missing", "missing"]
+    r = plan.run(ts, engine=eng, show_progress=False)
+    assert r == {"pulled": 2, "skipped": 0, "failed": []}
+    assert [t.status() for t in ts] == ["done", "done"]
+    assert ts[0].meta()["rows"] == 50
+
+    # second run downloads nothing
+    assert plan.run(ts, engine=eng, show_progress=False)["pulled"] == 0
+
+    # a changed query makes files stale -> re-pulled
+    ts2 = _tasks(root, cols="permno, date")
+    assert [t.status() for t in ts2] == ["stale", "stale"]
+    assert plan.run(ts2, engine=eng, show_progress=False)["pulled"] == 2
+
+    # --force re-pulls done files
+    assert plan.run(ts2, force=True, engine=eng, show_progress=False)["pulled"] == 2
+
+    # a failing file does not stop the others, and a re-run pulls only what failed
+    bad = Task("crsp.bad", "2010", root / "bad.parquet", "select * from no_such_table")
+    (root / "year=2011" / "part.parquet").unlink()
+    r = plan.run(ts2 + [bad], engine=eng, show_progress=False)
+    assert r["pulled"] == 1 and len(r["failed"]) == 1
+    assert [t.status() for t in ts2] == ["done", "done"]
+
+    tot = plan.print_status(ts2 + [bad])
+    assert tot == {"done": 2, "stale": 0, "missing": 1}
+    out = capsys.readouterr().out
+    assert "2/3 files done" in out
+
+
+def test_interrupted_write_is_not_done(tmp_path):
+    root = tmp_path / "raw"
+    t = _tasks(root)[0]
+    t.out.parent.mkdir(parents=True)
+    (t.out.parent / "part.parquet.tmp").write_bytes(b"partial")
+    assert t.status() == "missing"

@@ -36,9 +36,16 @@ outbound access to that port. A sandboxed container that only allows HTTPS throu
 ```bash
 crowdrl wrds-check                            # confirms access to every table in configs/wrds.yaml
 crowdrl wrds-describe taqmsec <iid_table>     # find the Intraday Indicator column names, edit configs/wrds.yaml
+crowdrl extract --status                      # what is done / stale / missing, rows, sizes, time left (no download)
 crowdrl extract                               # -> data/raw/** parquet (CRSP, Compustat, CCM, 13F, MF, IID)
+crowdrl extract --only taq --years 2010 2011  # a subset; --force re-downloads files already done
 crowdrl build-features                        # factors, trade vectors, IMM crowd filter, forecasts, Gate A
 ```
+
+Extraction is cached and resumable. Files already in `data/raw` are skipped. A file is pulled again
+only when the query that produced it changes (for example after you edit a column mapping), or with
+`--force`. Ctrl-C or a failed file loses nothing: run the same command again and it continues. Each
+file has a `<file>.query.json` next to it with its query, row count and download time.
 
 `crowdrl demo-real` runs `build-features` end to end on a **synthetic fake-WRDS dataset** (same
 schemas, planted momentum crowd), so you can see the real-data path work before you have access.

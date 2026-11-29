@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from .connect import query
+from .plan import Task
 
 
 def build_iid_sql(cfg: dict, year: int) -> str:
@@ -44,21 +44,18 @@ def build_iid_sql(cfg: dict, year: int) -> str:
     return f"select {', '.join(sel)} from {table} a join {link['table']} b on " + " and ".join(on)
 
 
-def extract_iid(root: Path, start: int, end: int, cfg: dict):
-    for y in range(start, end + 1):
-        sql = build_iid_sql(cfg, y)
-        df = query(sql)
-        df["date"] = pd.to_datetime(df["date"])
-        n0 = len(df)
-        df = df.dropna(subset=["permno"])
-        df["permno"] = df["permno"].astype("int64")
-        dup = df.duplicated(["date", "permno"], keep=False)
-        if dup.any():  # several share classes mapped to one permno: aggregate additive fields
-            add = [c for c in df.columns if c in ("oi_dollar", "dollar_vol") or c.startswith("oi_")]
-            first = [c for c in df.columns if c not in add + ["date", "permno"]]
-            df = df.groupby(["date", "permno"], as_index=False).agg({**{c: "sum" for c in add}, **{c: "first" for c in first}})
-        p = root / "taq_iid" / f"year={y}"
-        p.mkdir(parents=True, exist_ok=True)
-        df.to_parquet(p / "part.parquet", index=False)
-        print(f"{cfg['table_pattern'].format(year=y)}: {len(df):,} stock-days ({n0 - len(df):,} unlinked or merged)",
-              flush=True)
+def _iid_post(df):
+    """Drop unlinked rows; merge share classes mapped to one permno (sum flows, keep first of the rest)."""
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.dropna(subset=["permno"])
+    df["permno"] = df["permno"].astype("int64")
+    if df.duplicated(["date", "permno"]).any():
+        add = [c for c in df.columns if c == "dollar_vol" or c.startswith("oi_")]
+        first = [c for c in df.columns if c not in add + ["date", "permno"]]
+        df = df.groupby(["date", "permno"], as_index=False).agg({**{c: "sum" for c in add}, **{c: "first" for c in first}})
+    return df
+
+
+def tasks(root: Path, start: int, end: int, cfg: dict) -> list[Task]:
+    return [Task("taq.iid", str(y), root / "taq_iid" / f"year={y}" / "part.parquet", build_iid_sql(cfg, y),
+                 post=_iid_post) for y in range(start, end + 1)]
