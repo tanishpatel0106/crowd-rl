@@ -1,0 +1,21 @@
+# Experiment 1 - oracle recovery.  Linear impact, temporary decay, AR(1) crowd flow that is
+# observed, non-binding constraints: the crowd-aware LQ oracle (P2) is optimal, so the trained
+# residual must collapse to m = 1, b = 0.  Failure means a bug, not a finding.
+market:
+  mode: lq
+env:
+  risk_cap: 1.0
+  pos_cap_adv: 100.0
+  turnover_cap: 100.0
+  neutrality: none
+  projection: fast
+  lambda_res: 0.0001
+train:
+  iters: 200
+  batch: 16
+  pool: 128
+  lr: 0.001
+  init_scale: 1.0      # start far from the oracle so recovery is a real test
+tolerance:
+  m: 0.02              # mean |m - 1|
+  b_adv: 0.001         # mean |b| / ADV

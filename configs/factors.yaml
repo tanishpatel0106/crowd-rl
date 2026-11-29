@@ -1,0 +1,9 @@
+# Canonical factor strategies the crowd is assumed to track (spec, Crowd-capital estimation).
+value:         {signal: book_to_market, formation: june, sign: 1, lag: "6 months after FYE"}
+momentum:      {signal: ret_12_1, formation: monthly, sign: 1}
+profitability: {signal: operating_profitability, formation: june, sign: 1}
+investment:    {signal: asset_growth, formation: june, sign: -1}
+low_risk:      {signal: minus_beta_252d, formation: monthly, sign: 1}
+reversal:      {signal: minus_ret_5d, formation: weekly, sign: 1}
+weights: {mode: quantile_sort, quantile: 0.3}   # shared with the simulator (factors/signals.py)
+execution_profile: {S: 4, estimate_on: first third of sample, then frozen}

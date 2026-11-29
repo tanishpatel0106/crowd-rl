@@ -1,0 +1,50 @@
+# WRDS extraction + real-data feature build.
+# Credentials: environment variables WRDS_USERNAME and WRDS_PASSWORD (never put them here).
+# Confirm every table name with `crowdrl wrds-check` / `crowdrl wrds-describe` first:
+# CRSP's newer CIZ format renames several tables (e.g. crsp.dsf_v2, crsp.stksecurityinfohist).
+sample:
+  start_year: 2003
+  end_year: 2025
+
+tables:
+  dsf: crsp.dsf
+  dsenames: crsp.dsenames
+  dsedelist: crsp.dsedelist
+  dsi: crsp.dsi
+  dsp500list: crsp.dsp500list
+  ff_daily: ff.factors_daily
+  ff_monthly: ff.factors_monthly
+  funda: comp.funda
+  ccm: crsp.ccmxpf_lnkhist
+  s34: tfn.s34
+  mf_tna: crsp.monthly_tna_ret_nav
+  mf_hdr: crsp.fund_hdr
+  mf_portnomap: crsp.portnomap
+  mf_holdings: crsp.holdings
+
+# WRDS Intraday Indicators: names vary by release - CONFIRM with
+#   crowdrl wrds-describe <library> <table>
+# then map your columns onto the canonical names below.
+taq_iid:
+  table_pattern: "taqmsec.wrds_iid_{year}"     # CONFIRM
+  dollar_scale: 1.0e-6                        # source $ -> $M
+  columns:                                    # canonical: source column  (CONFIRM every entry)
+    date: date
+    permno: permno
+    oi_dollar: oimb_dollar
+    buy_vol_lr: buyvol_lr
+    sell_vol_lr: sellvol_lr
+    kyle_lambda: kyle_lambda
+    eff_spread: effective_spread
+    dollar_vol: dollar_volume
+
+universe:
+  top_n: 3000
+  min_price: 5.0
+  min_age_days: 252
+
+factors: [value, momentum, reversal, profitability, investment, low_risk]
+kappa0: {value: 20000, momentum: 30000, reversal: 5000, profitability: 10000, investment: 10000, low_risk: 10000}
+psi: 0.5            # FIP partial-scaling prior (estimated with crowd.fund_flow_pressure.estimate_psi)
+ridge: 0.0          # shrinkage in the 13F anchor regression (raise if factor vectors are collinear)
+gate_a_split: 0.6   # share of the sample used in-sample for Gate A

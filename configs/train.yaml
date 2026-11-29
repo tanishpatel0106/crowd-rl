@@ -1,0 +1,37 @@
+# Synthetic market + training configuration (Stage 1-sized: 40 names, 3 signals).
+# Units: $ millions for money, fractions for returns, trading days for time.
+universe:
+  N: 40
+  n_sectors: 4
+  adv_median: 300.0        # $M median daily dollar volume
+  seed: 7
+
+market:
+  mode: realistic          # realistic | lq
+  T: 63                    # episode = one quarter
+  half_lives: [250.0, 60.0, 5.0]      # value, momentum, reversal
+  loadings: [0.010, 0.015, 0.020]     # E[r] per unit signal, in units of sigma
+  kappa0: [800.0, 1500.0, 400.0]      # $M following each canonical strategy
+  rebalance_every: [63, 21, 5]
+  p_unwind: 0.002
+  unwind_speed: 0.08
+
+env:
+  gamma_rel: 20.0
+  risk_cap: 0.015          # daily ex-ante vol cap (fraction of AUM)
+  pos_cap_adv: 1.0         # |position| <= 1 day of ADV
+  turnover_cap: 0.30       # daily turnover cap (fraction of AUM)
+  neutrality: sector
+  projection: fast         # fast (training default) | cvx (exact cvxpylayers QP)
+  lambda_res: 0.001
+  eps_tilt: 0.02
+
+train:
+  iters: 300
+  ppo_iters: 120
+  batch: 16
+  pool: 128
+  lr: 0.001
+  lr_p6: 0.02
+  hidden: 64
+  log_every: 10

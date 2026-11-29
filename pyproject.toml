@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crowdrl"
+version = "0.1.0"
+description = "Co-impact-aware reinforcement learning for portfolio rebalancing"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy", "scipy", "pandas", "pyarrow", "torch", "cvxpy", "cvxpylayers",
+  "pyyaml", "scikit-learn", "matplotlib",
+]
+
+[project.optional-dependencies]
+wrds = ["sqlalchemy>=2", "psycopg2-binary"]
+dev = ["pytest"]
+
+[project.scripts]
+crowdrl = "crowdrl.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::SyntaxWarning", "ignore::DeprecationWarning", "ignore::UserWarning"]

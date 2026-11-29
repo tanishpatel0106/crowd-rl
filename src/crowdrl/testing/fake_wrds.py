@@ -1,0 +1,152 @@
+"""Synthetic stand-in for the WRDS extracts, written in the same schemas as `wrds_io`.
+
+Used by the integration test and the `crowdrl demo-real` command so the real-data
+pipeline can be exercised end to end without a WRDS connection.  A momentum
+crowd with known capital trades the canonical 12-1 portfolio; its flow enters
+order imbalance and (through square-root impact) returns, so Gate A should pass.
+NOTHING here is real data.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from ..factors.execution_profile import default_profile
+from ..factors.signals import drifted_weights, long_short_weights
+from ..factors.trade_vectors import monthly_formation
+from ..impact.cost_model import EPS_Z
+
+
+def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", end: str = "2013-12-31",
+                   kappa_mom: float = 3000.0, seed: int = 0) -> dict:
+    rng = np.random.default_rng(seed)
+    root = Path(root)
+    dates = pd.bdate_range(start, end)
+    T, N = len(dates), n_stocks
+    permnos = np.arange(10001, 10001 + N)
+    sigma = rng.uniform(0.012, 0.03, N)
+    V = 60.0 * np.exp(0.8 * rng.standard_normal(N))           # $M ADV
+    mkt = 0.009 * rng.standard_normal(T)
+    base = mkt[:, None] * rng.uniform(0.7, 1.3, N) + sigma * 0.8 * rng.standard_normal((T, N))
+    # Sequential simulation: the crowd forms its 12-1 momentum portfolio on OBSERVED (post-impact)
+    # returns, exactly as the pipeline will recompute it.
+    omega = default_profile()
+    form = monthly_formation(dates)
+    other = 0.04 * V * rng.standard_normal((T, N))
+    mis = 0.06 * V * rng.standard_normal((T, N))
+    ret = np.zeros((T, N))
+    d = np.zeros((T, N))
+    q = np.zeros((T, N))
+    held_w = np.zeros((T, N))
+    w = np.zeros(N)
+    lr = np.zeros((T, N))
+    for t in range(T):
+        # formation date t: target from 12-1 momentum known at t-1 (log returns t-252 .. t-22),
+        # matching build_factor(momentum_signal(ret).shift(1)); drift approximated with base returns
+        w_drift = drifted_weights(w, base[t]) if t > 0 else w
+        if form[t] and t >= 253:
+            sig = lr[t - 252:t - 21].sum(0)
+            tgt = long_short_weights(sig, quantile=0.3)
+            d[t] = tgt - w_drift
+            w = tgt
+        else:
+            w = w_drift
+        held_w[t] = w
+        q[t] = kappa_mom * sum(omega[s] * d[t - s] for s in range(len(omega)) if t - s >= 0)
+        flow = q[t] + other[t]                                   # true net order flow ($M)
+        z = flow / V
+        ret[t] = base[t] + 0.8 * sigma * z * (z * z + EPS_Z ** 2) ** (-0.25)
+        lr[t] = np.log1p(ret[t])
+    oi = q + other + mis                                         # Lee-Ready measured imbalance
+    mom = {"held": pd.DataFrame(held_w, index=dates, columns=permnos)}
+    prc = 30.0 * np.exp(np.cumsum(np.log1p(ret), 0))
+    openprc = prc / (1 + 0.7 * ret)                            # intraday share of the day's move
+    shrout = (V * 250 / 1.0) / prc[0] * 1e3                    # thousands of shares, ~1x annual turnover
+    dsf = pd.DataFrame({
+        "permno": np.repeat(permnos[None], T, 0).ravel(), "date": np.repeat(dates.values, N),
+        "ret": ret.ravel(), "retx": ret.ravel(), "prc": prc.ravel(), "openprc": openprc.ravel(),
+        "vol": (V[None] * 1e6 / prc).ravel(), "shrout": np.repeat(shrout[None], T, 0).ravel(),
+        "cfacpr": 1.0, "cfacshr": 1.0, "bidlo": (prc * 0.99).ravel(), "askhi": (prc * 1.01).ravel()})
+    out = {}
+
+    def w(df, *parts):
+        p = root.joinpath(*parts)
+        p.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(p / "part.parquet", index=False)
+        out["/".join(parts)] = len(df)
+
+    for y in sorted(set(dates.year)):
+        w(dsf[pd.DatetimeIndex(dsf["date"]).year == y], "crsp", "dsf", f"year={y}")
+    names = pd.DataFrame({"permno": permnos, "namedt": pd.Timestamp("1990-01-01"), "nameendt": pd.Timestamp("2099-12-31"),
+                          "shrcd": 11, "exchcd": 1, "siccd": 3000, "ncusip": [f"{p:08d}" for p in permnos],
+                          "ticker": [f"T{p}" for p in permnos], "comnam": [f"FAKE CO {p}" for p in permnos]})
+    w(names, "crsp", "dsenames")
+    w(pd.DataFrame({"permno": [permnos[-1]], "dlstdt": [dates[-30]], "dlret": [-0.3], "dlstcd": [500]}), "crsp", "dsedelist")
+    w(pd.DataFrame({"date": dates, "vwretd": mkt, "ewretd": mkt}), "crsp", "dsi")
+    # Compustat: annual, Dec fiscal year
+    fy = []
+    for p in permnos:
+        be0 = rng.uniform(100, 2000)
+        for y in range(2006, 2014):
+            fy.append({"gvkey": f"G{p}", "datadate": pd.Timestamp(f"{y}-12-31"), "fyear": y, "at": be0 * 2.5,
+                       "lt": be0 * 1.5, "ceq": be0, "seq": be0, "txditc": 0.0, "pstkrv": 0.0, "pstkl": 0.0, "pstk": 0.0,
+                       "revt": be0 * 0.8, "sale": be0 * 0.8, "cogs": be0 * 0.5, "xsga": be0 * 0.1, "xint": be0 * 0.02,
+                       "ib": be0 * 0.1})
+            be0 *= np.exp(0.1 * rng.standard_normal())
+    w(pd.DataFrame(fy), "compustat", "funda")
+    w(pd.DataFrame({"gvkey": [f"G{p}" for p in permnos], "permno": permnos, "linktype": "LC", "linkprim": "P",
+                    "linkdt": pd.Timestamp("1990-01-01"), "linkenddt": pd.Timestamp("2099-12-31")}), "compustat", "ccm")
+    # 13F: institutional dollars = passive base + momentum crowd holdings
+    held = mom["held"]
+    qe = pd.date_range(start, end, freq="QE")
+    rows = []
+    for d in qe:
+        t = dates.searchsorted(d) - 1
+        hv = held.iloc[t].values
+        dollars = 0.2 * V * 20 + kappa_mom * hv * (1 + 0.05 * rng.standard_normal())
+        for i, p in enumerate(permnos):
+            rows.append({"mgrno": 1, "rdate": d, "fdate": d, "cusip": f"{p:08d}", "shares": max(dollars[i], 0.1) * 1e6 / prc[t, i]})
+            if dollars[i] < 0.1:  # negative crowd dollars: 13F is long-only - show as reduced long holdings
+                pass
+    s34 = pd.DataFrame(rows)
+    s34["date_available"] = s34["rdate"] + pd.Timedelta(days=45)
+    w(s34, "tfn", "s34", "year=all")
+    # Mutual funds: 10 active funds, 2 index funds
+    funds = np.arange(1, 13)
+    me_ = pd.Series(range(len(funds)))
+    months = pd.date_range(start, end, freq="ME")
+    tna = []
+    for f in funds:
+        level = rng.uniform(200, 2000)
+        for m in months:
+            r = 0.01 * rng.standard_normal()
+            flow = level * 0.03 * rng.standard_normal()
+            level = max(level * (1 + r) + flow, 10.0)
+            tna.append({"crsp_fundno": f, "caldt": m, "mtna": level, "mret": r})
+    (root / "mf").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(tna).to_parquet(root / "mf" / "tna.parquet", index=False)
+    pd.DataFrame({"crsp_fundno": funds, "index_fund_flag": ["" if f <= 10 else "D" for f in funds],
+                  "et_flag": ""}).to_parquet(root / "mf" / "fund_hdr.parquet", index=False)
+    pd.DataFrame({"crsp_fundno": funds, "crsp_portno": funds + 1000, "begdt": pd.Timestamp("1990-01-01"),
+                  "enddt": pd.Timestamp("2099-12-31")}).to_parquet(root / "mf" / "portnomap.parquet", index=False)
+    hold = []
+    for f in funds:
+        names_f = rng.choice(permnos, 40, replace=False)
+        for d in qe:
+            for p in names_f:
+                hold.append({"crsp_portno": f + 1000, "report_dt": d, "eff_dt": d + pd.Timedelta(days=30), "permno": p,
+                             "nbr_shares": 1e5, "market_val": rng.uniform(1, 20) * 1e6})
+    h = pd.DataFrame(hold)
+    h["date_available"] = h["eff_dt"]
+    w(h, "mf", "holdings", "year=all")
+    # Intraday Indicators (only the canonical fields the pipeline needs); OI in dollars
+    iid = pd.DataFrame({"date": np.repeat(dates.values, N), "permno": np.repeat(permnos[None], T, 0).ravel(),
+                        "oi_dollar": (oi * 1e6).ravel(), "dollar_vol": (np.repeat(V[None], T, 0) * 1e6).ravel()})
+    miss = rng.random(len(iid)) < 0.01      # 1% missing stock-days: must be dropped, not zero-filled
+    iid = iid[~miss]
+    for y in sorted(set(dates.year)):
+        w(iid[pd.DatetimeIndex(iid["date"]).year == y], "taq_iid", f"year={y}")
+    return {"files": out, "kappa_mom": kappa_mom,
+            "truth": {"q": pd.DataFrame(q, index=dates, columns=permnos), "flow": pd.DataFrame(q + other, index=dates, columns=permnos), "V": V, "sigma": sigma}, "omega": omega.tolist(), "dates": (str(dates[0].date()), str(dates[-1].date()))}

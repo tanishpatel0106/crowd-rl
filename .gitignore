@@ -1,0 +1,11 @@
+# WRDS licence: raw data is never committed
+data/raw/
+data/interim/
+data/features/
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+.pytest_cache/
+*.log
+results/dashboard/index_doc.json

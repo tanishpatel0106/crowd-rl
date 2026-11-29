@@ -1,0 +1,11 @@
+check,measure,value,target,result
+GP closed form vs Riccati,max abs difference in target position ($M),6.1e-15,< 1e-10,pass
+Crowd-aware GP vs Riccati,max abs difference in target position ($M),1.8e-15,< 1e-10,pass
+Oracle recovery,mean |m - 1| after training (start 0.131),0.0087,< 0.02,pass
+Oracle recovery,mean |tilt| / ADV after training (start 0.0035),0.00022,< 0.001,pass
+Oracle recovery,held-out gain vs oracle per $ AUM per quarter (se 8.9e-5),-1.6e-05,<= 0 within noise,pass
+Crowd filter (fake WRDS),"filtered momentum capital, $M (planted 3000)",3017,within 15%,pass
+Execution profile (fake WRDS),estimated same-day share (planted 0.434),0.432,within 0.05,pass
+Gate A linear (fake WRDS),out-of-sample t-stat on crowd forecast,-0.03,> 1.96,fail
+Gate A square-root (fake WRDS),out-of-sample t-stat on crowd forecast,9.96,> 1.96,pass
+Crowd filter (synthetic),variance of standardised innovations,1.001,0.5 to 2.0,pass

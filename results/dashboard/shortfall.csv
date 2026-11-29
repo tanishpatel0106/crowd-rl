@@ -1,0 +1,22 @@
+impact_Y,policy,label,aum_musd,spread_bp,own_impact_bp,crowd_alignment_bp,carried_dislocation_bp,total_bp
+0.7,P0,P0 Naive rebalance,2500.0,3.82,24.28,0.43,17.69,46.23
+0.7,P1,"P1 GP, own impact",2500.0,3.81,11.12,0.7,49.65,65.28
+0.7,P2,P2 Crowd-aware oracle,2500.0,3.86,10.05,1.31,11.37,26.59
+0.7,P3,P3 Residual RL on P2,2500.0,3.84,11.13,0.67,13.0,28.65
+0.7,P4,"P4 Residual RL, no crowd",2500.0,3.83,10.57,0.06,23.61,38.06
+0.7,P5,P5 End-to-end PPO,2500.0,3.63,14.25,-0.74,115.68,132.82
+0.7,P6,P6 Learned GP parameters,2500.0,3.95,5.23,0.14,44.48,53.8
+1.0,P0,P0 Naive rebalance,2500.0,3.82,34.68,0.62,25.27,64.4
+1.0,P1,"P1 GP, own impact",2500.0,3.82,14.54,0.88,75.82,95.06
+1.0,P2,P2 Crowd-aware oracle,2500.0,3.88,13.27,1.76,9.76,28.68
+1.0,P3,P3 Residual RL on P2,2500.0,3.85,14.76,0.71,14.35,33.68
+1.0,P4,"P4 Residual RL, no crowd",2500.0,3.84,13.41,-0.88,25.28,41.66
+1.0,P5,P5 End-to-end PPO,2500.0,3.63,20.91,-1.0,165.99,189.52
+1.0,P6,P6 Learned GP parameters,2500.0,3.95,7.47,0.2,63.55,75.17
+1.3,P0,P0 Naive rebalance,2500.0,3.82,45.09,0.8,32.85,82.57
+1.3,P1,"P1 GP, own impact",2500.0,3.82,17.73,1.01,102.29,124.86
+1.3,P2,P2 Crowd-aware oracle,2500.0,3.9,16.47,2.07,5.69,28.13
+1.3,P3,P3 Residual RL on P2,2500.0,3.86,18.32,0.58,13.8,36.56
+1.3,P4,"P4 Residual RL, no crowd",2500.0,3.86,16.21,-2.56,21.78,39.29
+1.3,P5,P5 End-to-end PPO,2500.0,3.64,27.76,-1.27,216.52,246.65
+1.3,P6,P6 Learned GP parameters,2500.0,3.95,9.72,0.26,82.61,96.53

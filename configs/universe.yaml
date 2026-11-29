@@ -1,0 +1,6 @@
+# Investable universe (spec, Data requirements).  Used by configs/wrds.yaml (`universe:` section).
+share_codes: [10, 11]
+exchange_codes: [1, 2, 3]     # NYSE, AMEX, NASDAQ
+min_price: 5.0
+top_n: 3000                   # approximate Russell 3000 by market cap
+min_age_days: 252             # exclude the first 12 months after listing

@@ -1,0 +1,73 @@
+"""WRDS connection.
+
+Credentials come from the environment (never from code or config files):
+    WRDS_USERNAME, WRDS_PASSWORD
+WRDS serves PostgreSQL at wrds-pgdata.wharton.upenn.edu:9737 (SSL required).
+This needs a direct TCP connection on port 9737: it does not work through an
+HTTPS-only proxy (e.g. a sandboxed cloud container); run extraction from a
+machine with normal outbound network access.
+"""
+from __future__ import annotations
+
+import os
+from contextlib import contextmanager
+
+import pandas as pd
+
+HOST = os.environ.get("WRDS_HOST", "wrds-pgdata.wharton.upenn.edu")
+PORT = int(os.environ.get("WRDS_PORT", "9737"))
+DB = "wrds"
+
+
+def engine():
+    import sqlalchemy as sa
+
+    user = os.environ.get("WRDS_USERNAME")
+    pw = os.environ.get("WRDS_PASSWORD")
+    if not user or not pw:
+        raise RuntimeError("Set WRDS_USERNAME and WRDS_PASSWORD in the environment.")
+    url = sa.engine.URL.create("postgresql+psycopg2", username=user, password=pw, host=HOST, port=PORT, database=DB)
+    return sa.create_engine(url, connect_args={"sslmode": "require", "connect_timeout": 20}, pool_pre_ping=True)
+
+
+@contextmanager
+def connection():
+    eng = engine()
+    try:
+        with eng.connect() as conn:
+            yield conn
+    finally:
+        eng.dispose()
+
+
+def query(sql: str, params: dict | None = None, chunksize: int | None = None) -> pd.DataFrame:
+    import sqlalchemy as sa
+
+    with connection() as conn:
+        if chunksize:
+            return pd.concat(pd.read_sql(sa.text(sql), conn, params=params, chunksize=chunksize))
+        return pd.read_sql(sa.text(sql), conn, params=params)
+
+
+def describe_table(library: str, table: str) -> pd.DataFrame:
+    """Column names and types - use this to confirm table names/fields before extraction."""
+    return query("""select column_name, data_type from information_schema.columns
+                    where table_schema = :lib and table_name = :tab order by ordinal_position""",
+                 {"lib": library, "tab": table})
+
+
+def list_tables(library: str) -> list[str]:
+    df = query("select table_name from information_schema.tables where table_schema = :lib order by 1", {"lib": library})
+    return df["table_name"].tolist()
+
+
+def check_access(tables: list[str]) -> pd.DataFrame:
+    """Try `select 1 from lib.table limit 1` for each table; returns access report."""
+    rows = []
+    for t in tables:
+        try:
+            query(f"select 1 from {t} limit 1")
+            rows.append({"table": t, "ok": True, "error": ""})
+        except Exception as e:  # noqa: BLE001 - report every failure verbatim
+            rows.append({"table": t, "ok": False, "error": str(e).splitlines()[0][:200]})
+    return pd.DataFrame(rows)

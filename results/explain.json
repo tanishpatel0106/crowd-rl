@@ -1,0 +1,35 @@
+{
+ "policy": "P3",
+ "aum": 2500.0,
+ "reason_code_counts": {
+  "accelerated: fast-decaying signal": 152,
+  "accelerated: liquidity cheap": 285,
+  "accelerated: position/risk management": 994,
+  "accelerated: supplying liquidity to crowd flow": 3,
+  "deferred: crowd trading the same way over the next days": 44,
+  "deferred: position/risk management": 1793,
+  "deferred: slow signal, no urgency": 701,
+  "oracle: no deviation": 887,
+  "slowed: carried dislocation / impact elevated": 706,
+  "slowed: unwind probability elevated": 26,
+  "tilted: leaning against forecast crowd flow": 43,
+  "timing: scheduled crowd event": 126
+ },
+ "saving_by_reason_code_$M": {
+  "deferred: position/risk management": -7.895493673086341,
+  "accelerated: position/risk management": -6.636024220710358,
+  "slowed: carried dislocation / impact elevated": -3.221978898895541,
+  "deferred: slow signal, no urgency": -3.0676078152417894,
+  "oracle: no deviation": 1.497989692031918,
+  "accelerated: liquidity cheap": -1.1814465142485253,
+  "accelerated: fast-decaying signal": -0.9669124134375919,
+  "deferred: crowd trading the same way over the next days": -0.16118110996939294,
+  "tilted: leaning against forecast crowd flow": -0.15024762320697377,
+  "slowed: unwind probability elevated": -0.13689285084453517,
+  "accelerated: supplying liquidity to crowd flow": -0.022498257700407354,
+  "timing: scheduled crowd event": 0.008117993802761252
+ },
+ "distilled_tree_r2": 0.35571377627294853,
+ "distilled_rules": "|--- y/V <= 0.11\n|   |--- f2 <= -1.24\n|   |   |--- y/V <= -0.23\n|   |   |   |--- value: [1.00]\n|   |   |--- y/V >  -0.23\n|   |   |   |--- value: [1.00]\n|   |--- f2 >  -1.24\n|   |   |--- D/sigma <= 0.44\n|   |   |   |--- y/V <= -0.22\n|   |   |   |   |--- value: [1.00]\n|   |   |   |--- y/V >  -0.22\n|   |   |   |   |--- f2 <= -0.38\n|   |   |   |   |   |--- value: [1.00]\n|   |   |   |   |--- f2 >  -0.38\n|   |   |   |   |   |--- value: [1.00]\n|   |   |--- D/sigma >  0.44\n|   |   |   |--- f2 <= 0.31\n|   |   |   |   |--- value: [1.00]\n|   |   |   |--- f2 >  0.31\n|   |   |   |   |--- value: [1.00]\n|--- y/V >  0.11\n|   |--- f2 <= -0.37\n|   |   |--- value: [1.00]\n|   |--- f2 >  -0.37\n|   |   |--- y/V <= 0.34\n|   |   |   |--- value: [1.00]\n|   |   |--- y/V >  0.34\n|   |   |   |--- value: [1.00]\n",
+ "mean_abs_m_minus_1": 0.0006400637522262138
+}

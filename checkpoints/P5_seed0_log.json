@@ -1,0 +1,152 @@
+[
+ {
+  "iter": 1,
+  "mean_episode_reward_per_aum": -0.0198734849691391,
+  "std": 0.36743226647377014,
+  "sec": 10.8
+ },
+ {
+  "iter": 5,
+  "mean_episode_reward_per_aum": -0.05274324491620064,
+  "std": 0.3661024570465088,
+  "sec": 34.6
+ },
+ {
+  "iter": 10,
+  "mean_episode_reward_per_aum": -0.08241420984268188,
+  "std": 0.36661142110824585,
+  "sec": 47.1
+ },
+ {
+  "iter": 15,
+  "mean_episode_reward_per_aum": -0.002747225807979703,
+  "std": 0.36625969409942627,
+  "sec": 57.4
+ },
+ {
+  "iter": 20,
+  "mean_episode_reward_per_aum": -0.06360730528831482,
+  "std": 0.36667948961257935,
+  "sec": 61.2
+ },
+ {
+  "iter": 25,
+  "mean_episode_reward_per_aum": 0.00022116780746728182,
+  "std": 0.3676064610481262,
+  "sec": 65.1
+ },
+ {
+  "iter": 30,
+  "mean_episode_reward_per_aum": -0.04277060180902481,
+  "std": 0.3677375018596649,
+  "sec": 69.0
+ },
+ {
+  "iter": 35,
+  "mean_episode_reward_per_aum": -0.041129253804683685,
+  "std": 0.3696354031562805,
+  "sec": 72.9
+ },
+ {
+  "iter": 40,
+  "mean_episode_reward_per_aum": -0.037975095212459564,
+  "std": 0.36989009380340576,
+  "sec": 76.9
+ },
+ {
+  "iter": 45,
+  "mean_episode_reward_per_aum": -0.04280378296971321,
+  "std": 0.36931928992271423,
+  "sec": 80.9
+ },
+ {
+  "iter": 50,
+  "mean_episode_reward_per_aum": -0.04780647158622742,
+  "std": 0.36792415380477905,
+  "sec": 84.7
+ },
+ {
+  "iter": 55,
+  "mean_episode_reward_per_aum": -0.04638264700770378,
+  "std": 0.36734411120414734,
+  "sec": 88.7
+ },
+ {
+  "iter": 60,
+  "mean_episode_reward_per_aum": -0.06900699436664581,
+  "std": 0.36756861209869385,
+  "sec": 92.4
+ },
+ {
+  "iter": 65,
+  "mean_episode_reward_per_aum": -0.05138380080461502,
+  "std": 0.36783936619758606,
+  "sec": 96.1
+ },
+ {
+  "iter": 70,
+  "mean_episode_reward_per_aum": -0.048406582325696945,
+  "std": 0.36744046211242676,
+  "sec": 100.0
+ },
+ {
+  "iter": 75,
+  "mean_episode_reward_per_aum": -0.06919675320386887,
+  "std": 0.3693375587463379,
+  "sec": 103.8
+ },
+ {
+  "iter": 80,
+  "mean_episode_reward_per_aum": -0.05820707231760025,
+  "std": 0.3711089491844177,
+  "sec": 107.8
+ },
+ {
+  "iter": 85,
+  "mean_episode_reward_per_aum": -0.031229238957166672,
+  "std": 0.3704734444618225,
+  "sec": 111.9
+ },
+ {
+  "iter": 90,
+  "mean_episode_reward_per_aum": -0.03495030850172043,
+  "std": 0.3683810532093048,
+  "sec": 116.0
+ },
+ {
+  "iter": 95,
+  "mean_episode_reward_per_aum": -0.01647498458623886,
+  "std": 0.3692378103733063,
+  "sec": 120.1
+ },
+ {
+  "iter": 100,
+  "mean_episode_reward_per_aum": -0.0982658788561821,
+  "std": 0.36916109919548035,
+  "sec": 124.1
+ },
+ {
+  "iter": 105,
+  "mean_episode_reward_per_aum": -0.04347947984933853,
+  "std": 0.3698408901691437,
+  "sec": 127.9
+ },
+ {
+  "iter": 110,
+  "mean_episode_reward_per_aum": -0.08983978629112244,
+  "std": 0.36833712458610535,
+  "sec": 131.8
+ },
+ {
+  "iter": 115,
+  "mean_episode_reward_per_aum": -0.08955615013837814,
+  "std": 0.3691798448562622,
+  "sec": 135.7
+ },
+ {
+  "iter": 120,
+  "mean_episode_reward_per_aum": -0.05833738297224045,
+  "std": 0.37017056345939636,
+  "sec": 139.6
+ }
+]

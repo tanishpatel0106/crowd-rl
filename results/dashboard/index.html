@@ -1,0 +1,298 @@
+<meta name="dash-one-writer">
+<meta name="dash-form" content="dashboard">
+<style>
+  .cr { display: grid; gap: var(--cds-gap-xl); font-variant-numeric: tabular-nums; }
+  .cr h1 { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; text-wrap: balance; }
+  .cr h2 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: 0; text-wrap: balance; }
+  .cr p { margin: 0; max-width: 72ch; }
+  .cr .muted { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+  .cr .head { display: grid; gap: var(--cds-gap-sm); }
+  .cr .bar { display: flex; flex-wrap: wrap; gap: var(--cds-gap-md); align-items: center; }
+  .cr .card { background: var(--color-panel); border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); display: grid; gap: var(--cds-gap-md); min-width: 0; }
+  .cr .tiles { display: grid; gap: var(--cds-gap-md); grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+  .cr .tile { display: grid; gap: var(--cds-gap-xs); align-content: start; }
+  .cr .tile .lab { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); letter-spacing: 0.02em; }
+  .cr .tile .big { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); min-height: 1.2em; }
+  .cr .tile .sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); min-height: 1.2em; }
+  .cr .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: var(--cds-font-size-caption); font-weight: var(--cds-font-weight-medium); border: 1px solid currentColor; }
+  .cr .pill.ok { color: var(--color-ok); } .cr .pill.bad { color: var(--color-bad); } .cr .pill.warn { color: var(--color-warn); }
+  .cr .chartbox { position: relative; min-height: 340px; }
+  .cr .chartbox.short { min-height: 300px; }
+  .cr .chartbox svg { display: block; width: 100%; overflow: visible; }
+  .cr .axis text, .cr .lbl { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); }
+  .cr .axis path, .cr .axis line { stroke: var(--cds-chart-axis); }
+  .cr .grid line { stroke: var(--cds-chart-grid); }
+  .cr .tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: var(--cds-pad-sm) var(--cds-pad-md); font-size: var(--cds-font-size-caption); min-width: 190px; z-index: 2; }
+  .cr .tip table { border-collapse: collapse; width: 100%; }
+  .cr .tip td { padding: 1px 4px; } .cr .tip td:last-child { text-align: right; }
+  .cr .legend { display: flex; flex-wrap: wrap; gap: var(--cds-gap-sm) var(--cds-gap-md); }
+  .cr .legend button { all: unset; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; font-size: var(--cds-font-size-caption); padding: 2px 4px; border-radius: 4px; }
+  .cr .legend button:focus-visible { outline: 2px solid var(--color-fg); }
+  .cr .legend button[aria-pressed="false"] { opacity: 0.4; }
+  .cr .legend .sw { width: 14px; height: 3px; border-radius: 2px; }
+  .cr .tablewrap { overflow-x: auto; }
+  .cr table.data { border-collapse: collapse; width: 100%; font-size: var(--cds-font-size-body); }
+  .cr table.data th, .cr table.data td { padding: 6px 10px; border-bottom: 1px solid var(--color-border-line); text-align: right; white-space: nowrap; }
+  .cr table.data th:first-child, .cr table.data td:first-child { text-align: left; }
+  .cr table.data th { color: var(--color-fg-muted); font-weight: var(--cds-font-weight-medium); font-size: var(--cds-font-size-caption); }
+  .cr table.data td.txt { text-align: left; white-space: normal; min-width: 14ch; }
+  .cr .two { display: grid; gap: var(--cds-gap-xl); grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  .cr details summary { cursor: pointer; font-weight: var(--cds-font-weight-medium); }
+  .cr details ul { margin: var(--cds-gap-sm) 0 0; padding-left: 1.2em; display: grid; gap: var(--cds-gap-xs); max-width: 80ch; }
+</style>
+
+<div class="cr">
+  <header class="head" id="overview">
+    <h1>Trading Against the Crowd: capacity results</h1>
+    <p data-draw="takeaway">—</p>
+    <p class="muted">Synthetic market: 40 stocks, 3 signals (value, momentum, reversal), crowd capital following each signal on public rebalance calendars, square-root co-impact with power-law decay. 64 quarter-long episodes per AUM point, one training seed. These are simulation results, not WRDS data.</p>
+    <div class="bar">
+      <label for="cr-y" class="muted">Impact coefficient Y</label>
+      <select id="cr-y" class="dash-select" aria-label="Impact coefficient Y">
+        <option value="0.7">0.7 (low impact)</option>
+        <option value="1.0" selected>1.0 (calibrated centre)</option>
+        <option value="1.3">1.3 (high impact)</option>
+      </select>
+    </div>
+  </header>
+
+  <section class="card" id="verdict">
+    <h2>Pre-registered kill criterion</h2>
+    <p class="muted">If the crowd-aware analytical oracle (P2) captures more than 90% of the residual RL policy's (P3) capacity gain over Gârleanu–Pedersen (P1), RL is not needed.</p>
+    <div class="tiles" data-draw="tiles" data-source="capacity decision"></div>
+  </section>
+
+  <section class="card" id="curves">
+    <h2>Net information ratio against AUM</h2>
+    <p class="muted">Each policy trades the same signals through the same constraint layer and impact simulator. Capacity is the AUM where a policy's net IR falls to half its value at $100M. Select a policy in the legend to hide or show it.</p>
+    <div class="legend" data-draw="legend"></div>
+    <div class="chartbox" data-draw="curve" data-source="curves"></div>
+  </section>
+
+  <div class="two">
+    <section class="card" id="capacity-table">
+      <h2>Capacity by policy</h2>
+      <p class="muted">Bootstrap p10 to p90 over episodes. "&gt; $20B" means the IR never halved on the grid.</p>
+      <div class="tablewrap">
+        <table class="data" data-source="capacity" data-row-key="impact_Y,policy">
+          <thead><tr><th data-field="label">Policy</th><th data-field="ir_at_100m">IR at $100M</th><th data-field="ir_at_20b">IR at $20B</th><th data-field="capacity_musd">Capacity</th><th data-field="capacity_p10">p10</th><th data-field="capacity_p90">p90</th></tr></thead>
+          <tbody data-draw="captable"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" id="shortfall">
+      <h2>Where the trading cost goes, at $2.5B</h2>
+      <p class="muted">Implementation shortfall in basis points of traded value. Carried dislocation is the price push left by earlier trades, the crowd's included; negative means the policy earned it back by trading against that push.</p>
+      <div class="legend" data-draw="sflegend"></div>
+      <div class="chartbox short" data-draw="shortfall" data-source="shortfall"></div>
+    </section>
+  </div>
+
+  <section class="card" id="validation">
+    <h2>Validation checks</h2>
+    <p class="muted">Correctness gates run before the capacity experiment. Fake-WRDS rows use a synthetic dataset in WRDS table formats with a planted crowd, because WRDS was not reachable from the build environment.</p>
+    <div class="tablewrap">
+      <table class="data" data-source="validation" data-row-key="check,measure">
+        <thead><tr><th data-field="check">Check</th><th data-field="measure">Measure</th><th data-field="value">Value</th><th data-field="target">Target</th><th data-field="result">Result</th></tr></thead>
+        <tbody data-draw="valtable"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <details id="notes">
+    <summary>Definitions and caveats</summary>
+    <ul>
+      <li>P0 naive weekly rebalance to the Markowitz target; P1 Gârleanu–Pedersen with own impact only; P2 crowd-aware linear-quadratic oracle with transient impact; P3 residual RL on P2 with crowd features; P4 residual RL on P1 without crowd features; P5 end-to-end PPO choosing trades directly; P6 Gârleanu–Pedersen with a learned trade rate and signal scaling.</li>
+      <li>Capacity is measured against each policy's own IR at $100M. P3 starts higher than P2, so it reaches half its starting IR sooner even where its IR stays close to P2's. Read the curves alongside the capacity figures.</li>
+      <li>One training seed and 300 pathwise iterations. The spec asks for at least five seeds. P5 (PPO) had 120 iterations and has not learned a useful policy.</li>
+      <li>Results are conditional on the simulated impact model. The spec counts a result only if it holds across the impact band, so compare all three Y settings.</li>
+      <li>Capacities beyond the $20B grid are stored as 40,000 ($M) in the source file and shown as "&gt; $20B".</li>
+    </ul>
+  </details>
+</div>
+
+<script>
+(function () {
+  const COLORS = { P0: 6, P1: 1, P2: 2, P3: 0, P4: 3, P5: 4, P6: 5 };
+  const NAMES = { P0: 'P0 Naive', P1: 'P1 GP own impact', P2: 'P2 Crowd-aware oracle', P3: 'P3 Residual RL on P2', P4: 'P4 RL, no crowd', P5: 'P5 PPO', P6: 'P6 Learned GP' };
+  const ORDER = ['P0', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6'];
+  const BEYOND = 40000;
+  window.crState = window.crState || { Y: '1.0', hidden: new Set(['P5']) };
+  const st = window.crState;
+  const col = (p) => dash.colors[COLORS[p] % dash.colors.length];
+  const fmtAum = (v) => (v >= BEYOND ? '> $20B' : v >= 1000 ? '$' + d3.format('.2~f')(v / 1000) + 'B' : '$' + d3.format(',.0f')(v) + 'M');
+  const fmtIr = d3.format('.2f');
+  const rowsFor = (id) => { const d = dash.data(id); return d.status === 'ok' ? d.data.filter((r) => r.impact_Y === st.Y) : null; };
+  const status = (id) => dash.data(id).status;
+  const redraw = () => ['takeaway', 'tiles', 'legend', 'curve', 'captable', 'shortfall'].forEach((n) => dash.draw(n));
+
+  const sel = document.getElementById('cr-y');
+  if (sel) { sel.value = st.Y; sel.addEventListener('change', () => { st.Y = sel.value; redraw(); }); }
+
+  function placeholder(el, id, what) {
+    const s = status(id);
+    el.textContent = s === 'error' ? what + ' could not load.' : '—';
+    el.classList.toggle('dash-skeleton', s === 'loading');
+  }
+
+  dash.draw('takeaway', (el) => {
+    const cap = rowsFor('capacity'); const dec = rowsFor('decision');
+    if (!cap || !dec || !dec.length) return placeholder(el, 'capacity', 'The summary');
+    el.classList.remove('dash-skeleton');
+    const c = Object.fromEntries(cap.map((r) => [r.policy, +r.capacity_musd]));
+    const share = +dec[0].p2_share_of_p3_gain;
+    const mk = (txt, src, field, where) => { const b = document.createElement('b'); b.textContent = txt; b.dataset.source = src; b.dataset.field = field; if (where) b.dataset.where = where; return b; };
+    const w = (p) => 'impact_Y=' + st.Y + '&policy=' + p;
+    el.replaceChildren(
+      'At Y = ' + st.Y + ', knowing the crowd lifts capacity from ', mk(fmtAum(c.P1), 'capacity', 'capacity_musd', w('P1')),
+      ' (P1) to ', mk(fmtAum(c.P2), 'capacity', 'capacity_musd', w('P2')),
+      ' (P2). The analytical oracle captures ', mk(d3.format('.0%')(share), 'decision', 'p2_share_of_p3_gain', 'impact_Y=' + st.Y),
+      ' of the RL policy’s capacity gain, so ' + (share > 0.9 ? 'by the pre-registered rule RL is not needed here.' : 'RL adds capacity beyond the oracle.'));
+  });
+
+  dash.draw('tiles', (el) => {
+    const cap = rowsFor('capacity'); const dec = rowsFor('decision');
+    if (!cap || !dec || !dec.length) { el.replaceChildren(); el.classList.toggle('dash-skeleton', status('capacity') === 'loading'); if (status('capacity') === 'error') el.textContent = 'Capacity figures could not load.'; return; }
+    el.classList.remove('dash-skeleton');
+    const by = Object.fromEntries(cap.map((r) => [r.policy, r]));
+    const share = +dec[0].p2_share_of_p3_gain;
+    const tile = (lab, val, src, field, where, sub, pill) => {
+      const t = document.createElement('div'); t.className = 'tile';
+      const l = document.createElement('div'); l.className = 'lab'; l.textContent = lab;
+      const v = document.createElement('div'); v.className = 'big'; v.textContent = val; v.dataset.source = src; v.dataset.field = field; v.dataset.where = where;
+      t.append(l, v);
+      if (pill) { const p = document.createElement('span'); p.className = 'pill ' + pill[1]; p.textContent = pill[0]; t.append(p); }
+      if (sub) { const s = document.createElement('div'); s.className = 'sub'; s.textContent = sub; t.append(s); }
+      return t;
+    };
+    const w = (p) => 'impact_Y=' + st.Y + '&policy=' + p;
+    el.replaceChildren(
+      tile('P2 share of P3 capacity gain', d3.format('.0%')(share), 'decision', 'p2_share_of_p3_gain', 'impact_Y=' + st.Y,
+           'Threshold 90%', share > 0.9 ? ['RL not needed', 'warn'] : ['RL needed', 'ok']),
+      tile('Capacity, P1 GP own impact', fmtAum(+by.P1.capacity_musd), 'capacity', 'capacity_musd', w('P1'), 'Net IR ' + fmtIr(+by.P1.ir_at_100m) + ' at $100M'),
+      tile('Capacity, P2 crowd-aware oracle', fmtAum(+by.P2.capacity_musd), 'capacity', 'capacity_musd', w('P2'), 'Net IR ' + fmtIr(+by.P2.ir_at_100m) + ' at $100M'),
+      tile('Capacity, P3 residual RL', fmtAum(+by.P3.capacity_musd), 'capacity', 'capacity_musd', w('P3'), 'Net IR ' + fmtIr(+by.P3.ir_at_100m) + ' at $100M'));
+  });
+
+  dash.draw('legend', (el) => {
+    el.replaceChildren(...ORDER.map((p) => {
+      const b = document.createElement('button'); b.type = 'button'; b.setAttribute('aria-pressed', String(!st.hidden.has(p)));
+      const sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = col(p);
+      b.append(sw, NAMES[p]);
+      b.onclick = () => { st.hidden.has(p) ? st.hidden.delete(p) : st.hidden.add(p); dash.draw('legend'); dash.draw('curve'); };
+      return b;
+    }));
+  });
+
+  dash.draw('curve', (el) => {
+    const rows = rowsFor('curves');
+    if (!rows) return placeholder(el, 'curves', 'The capacity chart');
+    el.classList.remove('dash-skeleton');
+    const W = el.clientWidth || 600, H = 340, m = { t: 12, r: 16, b: 40, l: 44 };
+    const data = rows.map((r) => ({ p: r.policy, a: +r.aum_musd, ir: +r.net_ir }));
+    const shown = data.filter((d) => !st.hidden.has(d.p));
+    const x = d3.scaleLog().domain(d3.extent(data, (d) => d.a)).range([m.l, W - m.r]);
+    const yv = shown.length ? shown : data;
+    const y = d3.scaleLinear().domain([Math.min(0, d3.min(yv, (d) => d.ir)), d3.max(yv, (d) => d.ir)]).nice().range([H - m.b, m.t]);
+    const svg = d3.create('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img')
+      .attr('aria-label', 'Line chart of net information ratio against AUM on a log scale for each policy at impact coefficient ' + st.Y);
+    const aums = [...new Set(data.map((d) => d.a))].sort((a, b) => a - b);
+    const tickVals = W < 480 ? aums.filter((_, i) => i % 2 === 0) : aums;
+    svg.append('g').attr('class', 'grid').selectAll('line').data(y.ticks(6)).join('line')
+      .attr('x1', m.l).attr('x2', W - m.r).attr('y1', y).attr('y2', y);
+    svg.append('line').attr('x1', m.l).attr('x2', W - m.r).attr('y1', y(0)).attr('y2', y(0)).style('stroke', 'var(--cds-chart-reference)');
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - m.b})`).call(d3.axisBottom(x).tickValues(tickVals).tickFormat(fmtAum));
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(${m.l},0)`).call(d3.axisLeft(y).ticks(6));
+    svg.append('text').attr('class', 'lbl').attr('x', m.l).attr('y', H - 6).text('AUM (log scale)');
+    const line = d3.line().x((d) => x(d.a)).y((d) => y(d.ir));
+    const groups = d3.group(shown, (d) => d.p);
+    for (const [p, pts] of groups) {
+      const s = pts.sort((a, b) => a.a - b.a);
+      svg.append('path').attr('d', line(s)).style('fill', 'none').style('stroke', col(p)).style('stroke-width', p === 'P2' || p === 'P3' ? 2.5 : 1.5);
+      svg.append('g').selectAll('circle').data(s).join('circle').attr('cx', (d) => x(d.a)).attr('cy', (d) => y(d.ir)).attr('r', 2.5).style('fill', col(p));
+    }
+    const focus = svg.append('line').attr('y1', m.t).attr('y2', H - m.b).style('stroke', 'var(--cds-chart-reference)').style('opacity', 0);
+    const tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true;
+    svg.append('rect').attr('x', m.l).attr('y', m.t).attr('width', W - m.l - m.r).attr('height', H - m.t - m.b).style('fill', 'transparent')
+      .on('pointermove', (ev) => {
+        const [px] = d3.pointer(ev);
+        const a = aums.reduce((best, v) => (Math.abs(x(v) - px) < Math.abs(x(best) - px) ? v : best), aums[0]);
+        focus.attr('x1', x(a)).attr('x2', x(a)).style('opacity', 1);
+        const pts = shown.filter((d) => d.a === a).sort((u, v) => v.ir - u.ir);
+        const tb = document.createElement('table');
+        for (const d of pts) { const tr = tb.insertRow(); const c1 = tr.insertCell(); const sw = document.createElement('span'); sw.className = 'sw'; sw.style.cssText = `display:inline-block;width:10px;height:3px;margin-right:6px;vertical-align:middle;background:${col(d.p)}`; c1.append(sw, NAMES[d.p]); tr.insertCell().textContent = fmtIr(d.ir); }
+        const h = document.createElement('div'); h.textContent = 'AUM ' + fmtAum(a) + ', net IR'; h.style.marginBottom = '4px';
+        tip.replaceChildren(h, tb); tip.hidden = false;
+        const left = x(a) / W * el.clientWidth;
+        tip.style.left = Math.min(Math.max(0, left + 12), el.clientWidth - 200) + 'px'; tip.style.top = '8px';
+      })
+      .on('pointerleave', () => { focus.style('opacity', 0); tip.hidden = true; });
+    el.replaceChildren(svg.node(), tip);
+  });
+
+  dash.draw('captable', (tb) => {
+    const rows = rowsFor('capacity');
+    if (!rows) { tb.replaceChildren(); return; }
+    tb.replaceChildren(...ORDER.map((p) => rows.find((r) => r.policy === p)).filter(Boolean).map((r) => {
+      const tr = document.createElement('tr'); tr.dataset.key = encodeURIComponent(r.impact_Y) + ',' + encodeURIComponent(r.policy);
+      const cells = [r.label, fmtIr(+r.ir_at_100m), fmtIr(+r.ir_at_20b), fmtAum(+r.capacity_musd), fmtAum(+r.capacity_p10), fmtAum(+r.capacity_p90)];
+      cells.forEach((v, i) => { const td = tr.insertCell(); td.textContent = v; if (i === 0) td.className = 'txt'; });
+      return tr;
+    }));
+  });
+
+  const SF = [['spread_bp', 'Spread', 1], ['own_impact_bp', 'Own impact', 0], ['crowd_alignment_bp', 'Crowd alignment', 3], ['carried_dislocation_bp', 'Carried dislocation', 2]];
+  dash.draw('sflegend', (el) => {
+    el.replaceChildren(...SF.map(([, name, c]) => { const s = document.createElement('span'); s.className = 'muted'; s.style.cssText = 'display:inline-flex;gap:6px;align-items:center'; const sw = document.createElement('span'); sw.className = 'sw'; sw.style.cssText = `width:10px;height:10px;border-radius:2px;background:${dash.colors[c % dash.colors.length]}`; s.append(sw, name); return s; }));
+  });
+
+  dash.draw('shortfall', (el) => {
+    const rows = rowsFor('shortfall');
+    if (!rows) return placeholder(el, 'shortfall', 'The cost breakdown');
+    el.classList.remove('dash-skeleton');
+    const data = ORDER.map((p) => rows.find((r) => r.policy === p)).filter(Boolean).filter((r) => r.policy !== 'P5');
+    const W = el.clientWidth || 400, rowH = 34, m = { t: 8, r: 52, b: 30, l: 150 }, H = m.t + m.b + rowH * data.length;
+    const stacks = data.map((r) => { let pos = 0, neg = 0; return { r, segs: SF.map(([k, name, c]) => { const v = +r[k]; const s = v >= 0 ? [pos, pos += v] : [neg += v, neg - v]; return { k, name, c, v, x0: s[0], x1: s[1] }; }) }; });
+    const lo = d3.min(stacks, (s) => d3.min(s.segs, (g) => g.x0)), hi = d3.max(stacks, (s) => d3.max(s.segs, (g) => g.x1));
+    const x = d3.scaleLinear().domain([Math.min(0, lo), hi]).nice().range([m.l, W - m.r]);
+    const y = d3.scaleBand().domain(data.map((r) => r.policy)).range([m.t, H - m.b]).padding(0.25);
+    const svg = d3.create('svg').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H).attr('role', 'img')
+      .attr('aria-label', 'Stacked bars of implementation shortfall components in basis points for each policy at $2.5B');
+    svg.append('g').attr('class', 'grid').selectAll('line').data(x.ticks(5)).join('line').attr('x1', x).attr('x2', x).attr('y1', m.t).attr('y2', H - m.b);
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - m.b})`).call(d3.axisBottom(x).ticks(W < 420 ? 3 : 5));
+    svg.append('line').attr('x1', x(0)).attr('x2', x(0)).attr('y1', m.t).attr('y2', H - m.b).style('stroke', 'var(--cds-chart-reference)');
+    svg.append('g').selectAll('text').data(data).join('text').attr('class', 'lbl').attr('x', m.l - 8).attr('y', (r) => y(r.policy) + y.bandwidth() / 2).attr('dy', '0.35em').attr('text-anchor', 'end').text((r) => NAMES[r.policy]);
+    const tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true;
+    for (const s of stacks) {
+      svg.append('g').selectAll('rect').data(s.segs).join('rect')
+        .attr('x', (g) => x(g.x0)).attr('width', (g) => Math.max(0, x(g.x1) - x(g.x0))).attr('y', y(s.r.policy)).attr('height', y.bandwidth())
+        .style('fill', (g) => dash.colors[g.c % dash.colors.length])
+        .on('pointermove', (ev) => {
+          const tb = document.createElement('table');
+          for (const g of s.segs) { const tr = tb.insertRow(); tr.insertCell().textContent = g.name; tr.insertCell().textContent = d3.format('.1f')(g.v) + ' bp'; }
+          const tr = tb.insertRow(); tr.insertCell().textContent = 'Total'; tr.insertCell().textContent = d3.format('.1f')(+s.r.total_bp) + ' bp';
+          const h = document.createElement('div'); h.textContent = NAMES[s.r.policy]; h.style.marginBottom = '4px';
+          tip.replaceChildren(h, tb); tip.hidden = false;
+          const [px, py] = d3.pointer(ev, el);
+          tip.style.left = Math.min(px + 12, el.clientWidth - 200) + 'px'; tip.style.top = (py + 12) + 'px';
+        })
+        .on('pointerleave', () => { tip.hidden = true; });
+      svg.append('text').attr('class', 'lbl').attr('x', W - m.r + 6).attr('y', y(s.r.policy) + y.bandwidth() / 2).attr('dy', '0.35em').text(d3.format('.0f')(+s.r.total_bp));
+    }
+    el.replaceChildren(svg.node(), tip);
+  });
+
+  dash.draw('valtable', (tb) => {
+    const d = dash.data('validation');
+    if (d.status !== 'ok') { tb.replaceChildren(); return; }
+    tb.replaceChildren(...d.data.map((r) => {
+      const tr = document.createElement('tr'); tr.dataset.key = encodeURIComponent(r.check) + ',' + encodeURIComponent(r.measure);
+      const fmtV = (v) => { const n = +v; return Math.abs(n) > 0 && Math.abs(n) < 1e-3 ? d3.format('.1e')(n) : Math.abs(n) >= 100 ? d3.format(',.0f')(n) : d3.format('.4~f')(n); };
+      [r.check, r.measure, fmtV(r.value), r.target].forEach((v, i) => { const td = tr.insertCell(); td.textContent = v; if (i < 2) td.className = 'txt'; });
+      const td = tr.insertCell(); const p = document.createElement('span'); p.className = 'pill ' + (r.result === 'pass' ? 'ok' : 'bad'); p.textContent = r.result; td.append(p);
+      return tr;
+    }));
+  });
+})();
+</script>

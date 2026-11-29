@@ -1,0 +1,318 @@
+"""Command-line interface:  crowdrl <command> [options]
+
+Synthetic (runs anywhere):
+  oracle-recovery   Experiment 1: train P3 in the LQ world, check it collapses to the oracle
+  train             Train P3/P4/P6 (pathwise) or P5 (PPO) in the synthetic market
+  evaluate          Capacity curves, shortfall decomposition, tests and decision rules for P0-P6
+  report            Plot capacity curves / write a markdown summary from evaluation.json
+  explain           Attribution, reason codes, distillation and saving attribution for a P3 checkpoint
+WRDS (needs WRDS_USERNAME / WRDS_PASSWORD and direct network access to WRDS):
+  wrds-check        Confirm access to every table in configs/wrds.yaml
+  wrds-describe     List the columns of a WRDS table
+  extract           Pull CRSP, Compustat, CCM, 13F, mutual funds, Intraday Indicators -> data/raw
+  build-features    Factors, trade vectors, crowd filter, crowd forecasts, Gate A -> data/features
+  demo-real         Run build-features on a synthetic fake-WRDS dataset (no WRDS needed)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import warnings
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_yaml(path):
+    import yaml
+
+    with open(path) as f:
+        return yaml.safe_load(f) or {}
+
+
+def _merge(a: dict, b: dict) -> dict:
+    out = dict(a)
+    for k, v in (b or {}).items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _sim_config(args) -> dict:
+    cfg = _load_yaml(args.config)
+    band = Path(args.config).parent / "impact_band.yaml"
+    if band.exists() and not getattr(args, "no_band", False):
+        cfg = _merge(cfg, {"env": _load_yaml(band).get("env", {})})
+    return cfg
+
+
+def cmd_oracle_recovery(args):
+    import numpy as np
+    import torch
+
+    from .env.factory import build_world
+    from .env.synthetic_env import sample_params
+    from .policy.policies import OraclePolicy
+    from .train.pathwise import train_pathwise
+
+    cfg = _load_yaml(args.config)
+    env = build_world(cfg)
+    tr = cfg.get("train", {})
+    pol, log = train_pathwise(env, "P3", iters=args.iters or tr.get("iters", 200), batch=tr.get("batch", 16),
+                              pool=tr.get("pool", 128), lr=tr.get("lr", 1e-3), seed=args.seed,
+                              init_scale=tr.get("init_scale", 1.0), log_every=20)
+    rng = np.random.default_rng(10_000 + args.seed)
+    diffs, m, b = [], [], []
+    for _ in range(args.eval_batches):
+        data, _ = env.sample(16, rng)
+        p = sample_params(env.ecfg, 16, rng)
+        with torch.no_grad():
+            a = env.rollout(data, p, pol, "P2", record=True)
+            o = env.rollout(data, p, OraclePolicy(), "P2")
+        diffs.append(((a["objective"] - o["objective"]) / a["aum"]).numpy())
+        m.append(np.abs(a["rec"]["m"] - 1).mean())
+        b.append((np.abs(a["rec"]["b"]) / env.uni.V).mean())
+    d = np.concatenate(diffs)
+    tol = cfg.get("tolerance", {"m": 0.02, "b_adv": 0.001})
+    res = {"heldout_gain_vs_oracle_per_aum": float(d.mean()), "se": float(d.std() / np.sqrt(len(d))),
+           "mean_abs_m_minus_1": float(np.mean(m)), "mean_abs_tilt_over_adv": float(np.mean(b))}
+    res["passed"] = bool(res["mean_abs_m_minus_1"] < tol["m"] and res["mean_abs_tilt_over_adv"] < tol["b_adv"]
+                         and res["heldout_gain_vs_oracle_per_aum"] < 3 * res["se"])
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "oracle_recovery.json").write_text(json.dumps(res, indent=1))
+    print(json.dumps(res, indent=1))
+    if not res["passed"]:
+        print("ORACLE RECOVERY FAILED - treat as a bug, not a finding (spec, Simulator and training).")
+        sys.exit(1)
+
+
+def cmd_train(args):
+    import torch
+
+    from .env.factory import build_world
+    from .train.pathwise import train_pathwise
+
+    cfg = _sim_config(args)
+    env = build_world(cfg, projection=args.projection)
+    tr = cfg.get("train", {})
+    out = Path(args.out)
+    for seed in args.seeds:
+        for kind in args.policies:
+            print(f"=== training {kind} seed {seed} ({env.ecfg.projection} projection) ===", flush=True)
+            if kind == "P5":
+                from .train.ppo import train_ppo
+
+                net, log = train_ppo(env, iters=args.iters or tr.get("ppo_iters", 100), batch=tr.get("batch", 16),
+                                     pool=tr.get("pool", 128), seed=seed)
+                out.mkdir(parents=True, exist_ok=True)
+                torch.save({"kind": "P5", "state_dict": net.state_dict()}, out / f"P5_seed{seed}.pt")
+                (out / f"P5_seed{seed}_log.json").write_text(json.dumps(log, indent=1))
+            else:
+                train_pathwise(env, kind, iters=args.iters or tr.get("iters", 300), batch=tr.get("batch", 16),
+                               pool=tr.get("pool", 128), lr=tr.get("lr", 1e-3) if kind != "P6" else tr.get("lr_p6", 2e-2),
+                               seed=seed, out_dir=out, hidden=tr.get("hidden", 64),
+                               attention=not args.no_attention, log_every=tr.get("log_every", 10))
+
+
+def _load_checkpoints(ckpt_dir: Path, env, seed: int):
+    import torch
+
+    from .train.pathwise import load_policy
+    from .train.ppo import PPOActorCritic, PPOPolicy
+    from .env.factory import n_features
+
+    pols = {}
+    for kind in ["P3", "P4", "P5", "P6"]:
+        p = ckpt_dir / f"{kind}_seed{seed}.pt"
+        if not p.exists():
+            continue
+        if kind == "P5":
+            ns, ng = n_features(env)
+            net = PPOActorCritic(ns, ng)
+            net.load_state_dict(torch.load(p, weights_only=False)["state_dict"])
+            pols["P5"] = PPOPolicy(net.eval())
+        else:
+            _, pol = load_policy(p, env)
+            pols[kind] = pol
+    return pols
+
+
+def cmd_evaluate(args):
+    from .env.factory import build_world
+    from .evaluate.backtest import evaluate
+
+    cfg = _sim_config(args)
+    env = build_world(cfg, projection=args.projection)
+    pols = _load_checkpoints(Path(args.checkpoints), env, args.seed)
+    print("policies:", ["P0", "P1", "P2"] + sorted(pols), "| projection:", env.ecfg.projection, flush=True)
+    res = evaluate(env, pols, n_episodes=args.episodes, out_dir=args.out,
+                   Y_band=args.Y or None, aum_grid=args.aum or None)
+    print(json.dumps(res["decision"], indent=1, default=str))
+
+
+def cmd_report(args):
+    from .evaluate.report import write_report
+
+    print(write_report(Path(args.evaluation), Path(args.out)))
+
+
+def cmd_explain(args):
+    from .env.factory import build_world
+    from .explain.run import explain_checkpoint
+
+    cfg = _sim_config(args)
+    env = build_world(cfg, projection="fast")
+    res = explain_checkpoint(env, Path(args.checkpoint), Path(args.out), aum=args.aum)
+    print(json.dumps(res, indent=1, default=str)[:4000])
+
+
+def _wrds_cfg(path):
+    return _load_yaml(path)
+
+
+def cmd_wrds_check(args):
+    from .wrds_io.connect import check_access
+
+    cfg = _wrds_cfg(args.config)
+    tables = list(cfg["tables"].values())
+    pat = cfg.get("taq_iid", {}).get("table_pattern")
+    if pat:
+        tables.append(pat.format(year=cfg["sample"]["start_year"]))
+    print(check_access(tables).to_string(index=False))
+
+
+def cmd_wrds_describe(args):
+    from .wrds_io.connect import describe_table
+
+    print(describe_table(args.library, args.table).to_string(index=False))
+
+
+def cmd_extract(args):
+    from .wrds_io import extract_13f, extract_compustat, extract_crsp, extract_mutual_funds, extract_taq_indicators
+
+    cfg = _wrds_cfg(args.config)
+    raw = Path(args.raw)
+    s, e = cfg["sample"]["start_year"], cfg["sample"]["end_year"]
+    t = cfg["tables"]
+    steps = args.only or ["crsp", "compustat", "13f", "mf", "taq"]
+    if "crsp" in steps:
+        extract_crsp.extract_names_and_delist(raw / "crsp", t)
+        extract_crsp.extract_index_returns(raw / "crsp", s - 2, e, t)
+        extract_crsp.extract_daily(raw / "crsp", s - 2, e, t)
+    if "compustat" in steps:
+        extract_compustat.extract_funda(raw / "compustat", s - 3, e, t)
+        extract_compustat.extract_ccm(raw / "compustat", t)
+    if "13f" in steps:
+        extract_13f.extract_s34(raw / "tfn", s - 1, e, t)
+    if "mf" in steps:
+        extract_mutual_funds.extract_mf(raw, s - 1, e, t)
+    if "taq" in steps:
+        extract_taq_indicators.extract_iid(raw, s, e, cfg["taq_iid"])
+
+
+def cmd_build_features(args):
+    from .pipeline_real import build_features
+
+    cfg = _wrds_cfg(args.config)
+    cfg = _merge(cfg, {"sample": {"start": cfg["sample"].get("start", f"{cfg['sample']['start_year']}-01-01"),
+                                  "end": cfg["sample"].get("end", f"{cfg['sample']['end_year']}-12-31")}})
+    res = build_features(cfg, Path(args.raw), Path(args.out))
+    print(json.dumps(res["meta"], indent=1))
+
+
+def cmd_demo_real(args):
+    from .pipeline_real import build_features
+    from .testing.fake_wrds import make_fake_wrds
+
+    raw, out = Path(args.out) / "fake_raw", Path(args.out) / "fake_features"
+    info = make_fake_wrds(raw, n_stocks=args.stocks)
+    print(f"fake WRDS written to {raw} (NOT real data); planted momentum capital = {info['kappa_mom']}")
+    cfg = {"sample": {"start": "2010-06-01", "end": "2013-12-31"},
+           "universe": {"top_n": 3000, "min_price": 1.0, "min_age_days": 100},
+           "factors": ["momentum", "value", "reversal", "low_risk"],
+           "kappa0": {"momentum": 1500, "value": 500, "reversal": 300, "low_risk": 300}}
+    build_features(cfg, raw, out)
+    import pandas as pd
+
+    k = pd.read_parquet(out / "kappa_mean.parquet")
+    print("filtered capital (last day):", k.iloc[-1].round(0).to_dict())
+
+
+def main(argv=None):
+    warnings.filterwarnings("ignore", category=SyntaxWarning)
+    warnings.filterwarnings("ignore", category=UserWarning)
+    ap = argparse.ArgumentParser(prog="crowdrl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cfg_default = str(ROOT / "configs" / "train.yaml")
+
+    s = sub.add_parser("oracle-recovery")
+    s.add_argument("--config", default=str(ROOT / "configs" / "oracle_recovery.yaml"))
+    s.add_argument("--iters", type=int)
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--eval-batches", type=int, default=8)
+    s.add_argument("--out", default=str(ROOT / "results"))
+    s.set_defaults(fn=cmd_oracle_recovery)
+
+    s = sub.add_parser("train")
+    s.add_argument("--config", default=cfg_default)
+    s.add_argument("--policies", nargs="+", default=["P3", "P4", "P6"])
+    s.add_argument("--seeds", nargs="+", type=int, default=[0])
+    s.add_argument("--iters", type=int)
+    s.add_argument("--projection", choices=["cvx", "fast"])
+    s.add_argument("--no-attention", action="store_true")
+    s.add_argument("--out", default=str(ROOT / "checkpoints"))
+    s.set_defaults(fn=cmd_train)
+
+    s = sub.add_parser("evaluate")
+    s.add_argument("--config", default=cfg_default)
+    s.add_argument("--checkpoints", default=str(ROOT / "checkpoints"))
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--episodes", type=int, default=64)
+    s.add_argument("--projection", choices=["cvx", "fast"])
+    s.add_argument("--Y", nargs="*", type=float)
+    s.add_argument("--aum", nargs="*", type=float)
+    s.add_argument("--out", default=str(ROOT / "results"))
+    s.set_defaults(fn=cmd_evaluate)
+
+    s = sub.add_parser("report")
+    s.add_argument("--evaluation", default=str(ROOT / "results" / "evaluation.json"))
+    s.add_argument("--out", default=str(ROOT / "results"))
+    s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("explain")
+    s.add_argument("--config", default=cfg_default)
+    s.add_argument("--checkpoint", default=str(ROOT / "checkpoints" / "P3_seed0.pt"))
+    s.add_argument("--aum", type=float, default=2500.0)
+    s.add_argument("--out", default=str(ROOT / "results"))
+    s.set_defaults(fn=cmd_explain)
+
+    wcfg = str(ROOT / "configs" / "wrds.yaml")
+    s = sub.add_parser("wrds-check")
+    s.add_argument("--config", default=wcfg)
+    s.set_defaults(fn=cmd_wrds_check)
+    s = sub.add_parser("wrds-describe")
+    s.add_argument("library")
+    s.add_argument("table")
+    s.set_defaults(fn=cmd_wrds_describe)
+    s = sub.add_parser("extract")
+    s.add_argument("--config", default=wcfg)
+    s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
+    s.add_argument("--only", nargs="*", choices=["crsp", "compustat", "13f", "mf", "taq"])
+    s.set_defaults(fn=cmd_extract)
+    s = sub.add_parser("build-features")
+    s.add_argument("--config", default=wcfg)
+    s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
+    s.add_argument("--out", default=str(ROOT / "data" / "features"))
+    s.set_defaults(fn=cmd_build_features)
+    s = sub.add_parser("demo-real")
+    s.add_argument("--out", default=str(ROOT / "data" / "interim"))
+    s.add_argument("--stocks", type=int, default=120)
+    s.set_defaults(fn=cmd_demo_real)
+
+    args = ap.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
