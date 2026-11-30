@@ -205,6 +205,63 @@ def _read_chunks(conn, sql, params, on_rows, stop, chunksize=100_000):
     return decimals_to_float(pd.concat(parts, ignore_index=True)) if parts else pd.DataFrame(columns=cols)
 
 
+_CONN_MARKERS = ("could not connect", "connection to server", "server closed the connection", "timeout", "timed out",
+                 "too many connections", "remaining connection slots", "connection reset", "ssl syscall", "eof detected",
+                 "terminating connection", "network is unreachable", "could not receive data", "could not send data",
+                 "could not translate host", "connection refused", "broken pipe", "connection not open")
+
+
+def err_text(e: BaseException, n: int = 500) -> str:
+    """The whole error message on one line (psycopg2 puts the actual reason on the second line)."""
+    return " ".join(str(e).split())[:n]
+
+
+def is_connection_error(e: BaseException) -> bool:
+    msg = str(e).lower()
+    return any(m in msg for m in _CONN_MARKERS) or type(e).__name__ in ("InterfaceError",)
+
+
+def connection_hint(e: BaseException) -> str:
+    msg = str(e).lower()
+    if "too many connections" in msg or "remaining connection slots" in msg:
+        return ("WRDS refused more simultaneous connections for your account. Close other WRDS sessions "
+                "(notebooks, WRDS Cloud jobs) and rerun with fewer workers, e.g. --workers 2.")
+    if "password authentication failed" in msg or "authentication" in msg:
+        return "WRDS rejected the login. Check WRDS_USERNAME / WRDS_PASSWORD (source .env) and that your account is active."
+    if "duo" in msg or "mfa" in msg or "two-factor" in msg:
+        return "WRDS is asking for multi-factor approval. Approve the prompt on your phone, then rerun."
+    if "could not translate host" in msg or "network is unreachable" in msg:
+        return "No network route to WRDS. Check your internet / VPN connection."
+    if "timeout" in msg or "timed out" in msg or "connection refused" in msg:
+        return ("The connection to wrds-pgdata.wharton.upenn.edu:9737 timed out or was refused: your network may "
+                "block port 9737, a VPN may have changed, or WRDS may be down (check the WRDS status page).")
+    if "server closed the connection" in msg or "ssl syscall" in msg or "eof detected" in msg or "reset" in msg:
+        return ("The connection dropped mid-transfer (laptop sleep, Wi-Fi change, or WRDS ended the session). "
+                "Keep the machine awake and rerun; finished files are kept.")
+    return "Run `crowdrl wrds-check` to see whether WRDS is reachable."
+
+
+class ConnectionProblem(RuntimeError):
+    pass
+
+
+def check_connection(engine, retries: int = 2, retry_base: float = 5.0) -> None:
+    """Fail fast with a clear reason if WRDS cannot be reached at all (before sizing and pulling)."""
+    import sqlalchemy as sa
+
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            with engine.connect() as conn:
+                conn.execute(sa.text("select 1"))
+            return
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if attempt < retries:
+                time.sleep(retry_base * (3 ** attempt))
+    raise ConnectionProblem(f"Cannot connect to WRDS: {err_text(last)}\n{connection_hint(last)}")
+
+
 def _count(engine, t: Task) -> int:
     import sqlalchemy as sa
 
@@ -217,9 +274,15 @@ def _count(engine, t: Task) -> int:
         return 0
 
 
-def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool = True, workers: int = 4) -> dict:
+def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool = True, workers: int = 4,
+        retries: int = 3, retry_base: float = 10.0, breaker: int = 3) -> dict:
     """Pull pending files in parallel (one connection per worker) with an overall row bar
-    (rows and files left, ETA, rate) and one row bar per active worker."""
+    (rows and files left, ETA, rate) and one row bar per active worker.
+
+    A file that fails with a connection error is retried `retries` times (waits retry_base * 3^k, jittered).
+    If `breaker` files in a row still fail on the connection, the run stops early with the reason instead of
+    failing every remaining file.  Finished files are always kept; rerunning resumes."""
+    import random
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from queue import Queue
@@ -240,9 +303,17 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
     if not pending:
         return {"pulled": 0, "skipped": skipped, "failed": []}
 
+    try:
+        check_connection(engine, retry_base=min(retry_base, 5.0))
+    except ConnectionProblem as e:
+        print(str(e), flush=True)
+        return {"pulled": 0, "skipped": skipped, "failed": [("connection", str(e).splitlines()[0])], "aborted": str(e)}
+
     stop = threading.Event()
     lock = threading.Lock()
     failed, done_n = [], [0]
+    streak, abort = [0], [None]
+    not_attempted = [0]
     overall = None
     t_start = time.time()
     pool = ThreadPoolExecutor(max_workers=workers)
@@ -273,6 +344,10 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
             slots.put(i + 1)
 
         def pull(t: Task):
+            if stop.is_set():
+                with lock:
+                    not_attempted[0] += 1
+                return
             slot = slots.get()
             expected = sizes.get(t.name, 0)
             pulled = [0]
@@ -287,29 +362,54 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
                 with lock:
                     overall.update(step)
 
+            def undo_progress():
+                with lock:
+                    overall.update(-min(pulled[0], expected))
+                pulled[0] = 0
+                bar.reset(total=expected or None)
+
             try:
-                with engine.connect() as conn:
-                    df = _read_chunks(conn, t.sql, t.params, on_rows, stop)
-                if t.post is not None:
-                    df = t.post(df)
-                t.out.parent.mkdir(parents=True, exist_ok=True)
-                tmp = t.out.with_name(t.out.name + ".tmp")
-                df.to_parquet(tmp, index=False)
-                os.replace(tmp, t.out)
-                dt = time.time() - t0
-                t.meta_path.write_text(json.dumps({"fingerprint": t.fingerprint(), "rows": int(len(df)),
-                                                   "seconds": round(dt, 1), "sql": " ".join(t.sql.split()),
-                                                   "params": t.params,
-                                                   "extracted_at": pd.Timestamp.now().isoformat(timespec="seconds")},
-                                                  indent=1, default=str))
-                with lock:
-                    overall.write(f"  done    {t.name:<26}{len(df):>12,} rows  {_fmt_dur(dt):>7}")
-            except _Stop:
-                return
-            except Exception as e:  # noqa: BLE001 - report and continue with the remaining files
-                with lock:
-                    failed.append((t.name, str(e).splitlines()[0][:200]))
-                    overall.write(f"  FAILED  {t.name:<26}{str(e).splitlines()[0][:120]}")
+                for attempt in range(retries + 1):
+                    try:
+                        with engine.connect() as conn:
+                            df = _read_chunks(conn, t.sql, t.params, on_rows, stop)
+                        if t.post is not None:
+                            df = t.post(df)
+                        t.out.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = t.out.with_name(t.out.name + ".tmp")
+                        df.to_parquet(tmp, index=False)
+                        os.replace(tmp, t.out)
+                        dt = time.time() - t0
+                        t.meta_path.write_text(json.dumps({"fingerprint": t.fingerprint(), "rows": int(len(df)),
+                                                           "seconds": round(dt, 1), "sql": " ".join(t.sql.split()),
+                                                           "params": t.params,
+                                                           "extracted_at": pd.Timestamp.now().isoformat(timespec="seconds")},
+                                                          indent=1, default=str))
+                        with lock:
+                            streak[0] = 0
+                            overall.write(f"  done    {t.name:<26}{len(df):>12,} rows  {_fmt_dur(dt):>7}")
+                        return
+                    except _Stop:
+                        return
+                    except Exception as e:  # noqa: BLE001
+                        conn_err = is_connection_error(e)
+                        if conn_err and attempt < retries and not stop.is_set():
+                            wait = retry_base * (3 ** attempt) * (1 + 0.3 * random.random())
+                            with lock:
+                                overall.write(f"  retry   {t.name:<26}in {wait:.0f}s ({attempt + 1}/{retries}): {err_text(e, 160)}")
+                            undo_progress()
+                            if stop.wait(wait):
+                                return
+                            continue
+                        with lock:
+                            failed.append((t.name, err_text(e)))
+                            overall.write(f"  FAILED  {t.name:<26}{err_text(e, 300)}")
+                            if conn_err:
+                                streak[0] += 1
+                                if streak[0] >= breaker and abort[0] is None:
+                                    abort[0] = e
+                                    stop.set()
+                        return
             finally:
                 bar.close()
                 with lock:
@@ -331,10 +431,16 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
     pool.shutdown(wait=True)
     if overall is not None:
         overall.close()
-    print(f"\nPulled {len(pending) - len(failed)} files in {_fmt_dur(time.time() - t_start)}; "
-          f"{skipped} skipped; {len(failed)} failed.")
-    for name, err in failed:
-        print(f"  {name}: {err}")
-    if failed:
-        print("Fix the cause and run the same command again: only the failed files are pulled.")
-    return {"pulled": len(pending) - len(failed), "skipped": skipped, "failed": failed}
+    pulled_n = len(pending) - len(failed) - not_attempted[0]
+    print(f"\nPulled {pulled_n} files in {_fmt_dur(time.time() - t_start)}; {skipped} skipped; {len(failed)} failed"
+          + (f"; {not_attempted[0]} not attempted" if not_attempted[0] else "") + ".")
+    if abort[0] is not None:
+        print(f"\nStopped early: {breaker} files in a row failed to connect to WRDS.\n  Reason: {err_text(abort[0])}\n"
+              f"  {connection_hint(abort[0])}\nFinished files are kept; run the same command again to resume.")
+    else:
+        for name, err in failed:
+            print(f"  {name}: {err}")
+        if failed:
+            print("Fix the cause and run the same command again: only the failed files are pulled.")
+    return {"pulled": pulled_n, "skipped": skipped, "failed": failed,
+            "aborted": err_text(abort[0]) if abort[0] is not None else None}

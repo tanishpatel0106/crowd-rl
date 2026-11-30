@@ -27,7 +27,10 @@ def engine(pool_size: int = 5):
     if not user or not pw:
         raise RuntimeError("Set WRDS_USERNAME and WRDS_PASSWORD in the environment.")
     url = sa.engine.URL.create("postgresql+psycopg2", username=user, password=pw, host=HOST, port=PORT, database=DB)
-    return sa.create_engine(url, connect_args={"sslmode": "require", "connect_timeout": 20}, pool_pre_ping=True,
+    return sa.create_engine(url, connect_args={"sslmode": "require", "connect_timeout": 20,
+                                           # TCP keepalives so idle routers/NAT do not drop long-running pulls
+                                           "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10,
+                                           "keepalives_count": 5}, pool_pre_ping=True,
                             pool_size=pool_size, max_overflow=0)
 
 
@@ -70,5 +73,5 @@ def check_access(tables: list[str]) -> pd.DataFrame:
             query(f"select 1 from {t} limit 1")
             rows.append({"table": t, "ok": True, "error": ""})
         except Exception as e:  # noqa: BLE001 - report every failure verbatim
-            rows.append({"table": t, "ok": False, "error": str(e).splitlines()[0][:200]})
+            rows.append({"table": t, "ok": False, "error": " ".join(str(e).split())[:300]})
     return pd.DataFrame(rows)

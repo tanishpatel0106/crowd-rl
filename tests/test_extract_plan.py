@@ -27,7 +27,7 @@ def test_skip_stale_force_and_resume(tmp_path, capsys):
     ts = _tasks(root)
     assert [t.status() for t in ts] == ["missing", "missing"]
     r = plan.run(ts, engine=eng, show_progress=False)
-    assert r == {"pulled": 2, "skipped": 0, "failed": []}
+    assert (r["pulled"], r["skipped"], r["failed"], r["aborted"]) == (2, 0, [], None)
     assert [t.status() for t in ts] == ["done", "done"]
     assert ts[0].meta()["rows"] == 50
 
@@ -105,3 +105,64 @@ def test_decimal_columns_become_float(tmp_path):
     assert out["ret"].dtype == np.float64 and out["dlret"].dtype == np.float64
     assert (1 + out["ret"].fillna(0)) * (1 + out["dlret"]) is not None   # arithmetic works
     assert plan.decimals_to_float(df.copy())["dlret"].tolist() == [-0.3, 0.0]
+
+
+class _Flaky:
+    """Engine wrapper whose connect() fails `fails` times (or forever) with a psycopg2-style two-line error."""
+
+    def __init__(self, eng, fails=None, msg='FATAL:  too many connections for role "tanish"', ok_first: int = 0):
+        import threading
+
+        self.eng, self.fails, self.msg, self.lock, self.calls = eng, fails, msg, threading.Lock(), 0
+        self.ok_first = ok_first
+
+    def connect(self):
+        with self.lock:
+            self.calls += 1
+            if self.calls <= self.ok_first:
+                return self.eng.connect()
+            if self.fails is None or self.fails > 0:
+                if self.fails is not None:
+                    self.fails -= 1
+                raise sa.exc.OperationalError("connect", {}, Exception(
+                    'connection to server at "wrds-pgdata.wharton.upenn.edu" (165.123.60.118), port 9737 failed:\n  '
+                    + self.msg))
+        return self.eng.connect()
+
+
+def test_transient_connection_errors_are_retried(tmp_path):
+    eng = _Flaky(_engine(tmp_path), fails=3, ok_first=1)    # pre-flight passes, then 3 connection failures
+    ts = _tasks(tmp_path / "raw")
+    r = plan.run(ts, engine=eng, show_progress=False, workers=2, retry_base=0.01)
+    assert r["pulled"] == 2 and r["failed"] == [] and r["aborted"] is None
+    assert all(t.status() == "done" for t in ts)
+
+
+def test_persistent_outage_stops_early_with_full_reason(tmp_path, capsys):
+    eng = _Flaky(_engine(tmp_path), fails=None)
+    ts = [Task("crsp.dsf", f"{k}", tmp_path / "raw" / f"f{k}.parquet", "select permno from dsf") for k in range(20)]
+    r = plan.run(ts, engine=eng, show_progress=False, workers=4, retry_base=0.01)
+    out = capsys.readouterr().out
+    assert r["pulled"] == 0 and r["aborted"]
+    assert "too many connections" in out and "--workers 2" in out     # the real reason and what to do
+    assert eng.calls <= 3                                              # the pre-flight check stopped it: no file storm
+
+
+def test_outage_mid_run_trips_the_breaker(tmp_path, capsys):
+    base = _engine(tmp_path)
+    eng = _Flaky(base, fails=0)
+    ts = [Task("crsp.dsf", f"{k}", tmp_path / "raw" / f"f{k}.parquet", "select permno from dsf") for k in range(30)]
+    import threading
+
+    def go_down():
+        eng.fails = None                       # WRDS becomes unreachable after the pre-flight check
+    t = threading.Timer(0.0, go_down)
+    orig = plan._count
+    plan._count = lambda e, task: (t.start() if not t.is_alive() and not t.finished.is_set() else None) or 0
+    try:
+        r = plan.run(ts, engine=eng, show_progress=False, workers=2, retry_base=0.01, breaker=3)
+    finally:
+        plan._count = orig
+    out = capsys.readouterr().out
+    assert r["aborted"] and "Stopped early" in out
+    assert len(r["failed"]) < len(ts)                                  # did not fail every remaining file
