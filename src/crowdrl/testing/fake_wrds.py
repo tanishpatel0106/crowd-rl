@@ -20,7 +20,7 @@ from ..impact.cost_model import EPS_Z
 
 
 def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", end: str = "2013-12-31",
-                   kappa_mom: float = 3000.0, seed: int = 0) -> dict:
+                   kappa_mom: float = 3000.0, seed: int = 0, n_funds: int = 12, holdings_per_fund: int = 40) -> dict:
     rng = np.random.default_rng(seed)
     root = Path(root)
     dates = pd.bdate_range(start, end)
@@ -132,37 +132,39 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     s34 = pd.DataFrame(rows)
     s34["date_available"] = s34["rdate"] + pd.Timedelta(days=45)
     w(s34, "tfn", "s34", "year=all")
-    # Mutual funds: 10 active funds, 2 index funds
-    funds = np.arange(1, 13)
-    me_ = pd.Series(range(len(funds)))
+    # Mutual funds (vectorised so full-scale samples can be generated): ~1/6 are index funds
+    rf = np.random.default_rng(seed + 1)
+    funds = np.arange(1, n_funds + 1)
     months = pd.date_range(start, end, freq="ME")
-    tna = []
-    for f in funds:
-        level = rng.uniform(200, 2000)
-        for m in months:
-            r = 0.01 * rng.standard_normal()
-            flow = level * 0.03 * rng.standard_normal()
-            level = max(level * (1 + r) + flow, 10.0)
-            tna.append({"crsp_fundno": f, "caldt": m, "mtna": level, "mret": r})
+    F, Mn = len(funds), len(months)
+    level = rf.uniform(200, 2000, F)
+    tna_v, ret_v = np.zeros((F, Mn)), 0.01 * rf.standard_normal((F, Mn))
+    for j in range(Mn):
+        level = np.maximum(level * (1 + ret_v[:, j]) + level * 0.03 * rf.standard_normal(F), 10.0)
+        tna_v[:, j] = level
     (root / "mf").mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(tna).to_parquet(root / "mf" / "tna.parquet", index=False)
-    pd.DataFrame({"crsp_fundno": funds, "index_fund_flag": ["" if f <= 10 else "D" for f in funds],
+    pd.DataFrame({"crsp_fundno": np.repeat(funds, Mn), "caldt": np.tile(months.values, F), "mtna": tna_v.ravel(),
+                  "mret": ret_v.ravel()}).to_parquet(root / "mf" / "tna.parquet", index=False)
+    n_index = max(1, F // 6)
+    pd.DataFrame({"crsp_fundno": funds, "index_fund_flag": ["" if f <= F - n_index else "D" for f in funds],
                   "et_flag": ""}).to_parquet(root / "mf" / "fund_hdr.parquet", index=False)
     pd.DataFrame({"crsp_fundno": funds, "crsp_portno": funds + 1000, "begdt": pd.Timestamp("1990-01-01"),
                   "enddt": pd.Timestamp("2099-12-31")}).to_parquet(root / "mf" / "portnomap.parquet", index=False)
-    hold = []
-    for f in funds:
-        names_f = rng.choice(permnos, 40, replace=False)
-        for d in qe:
-            for p in names_f:
-                hold.append({"crsp_portno": f + 1000, "report_dt": d, "eff_dt": d + pd.Timedelta(days=30), "permno": p,
-                             "nbr_shares": 1e5, "market_val": rng.uniform(1, 20) * 1e6})
-            for _ in range(5):                                         # bonds/cash/foreign: no permno in CRSP MF
-                hold.append({"crsp_portno": f + 1000, "report_dt": d, "eff_dt": d + pd.Timedelta(days=30),
-                             "permno": np.nan, "nbr_shares": 1e5, "market_val": 5e6})
-    h = pd.DataFrame(hold)
+    Hn = min(holdings_per_fund, N)
+    picks = np.argsort(rf.random((F, N)), axis=1)[:, :Hn]                     # each fund's stock list
+    Q = len(qe)
+    per_q = Hn + 5                                                            # + 5 rows with no permno (bonds, cash)
+    port = np.repeat(funds + 1000, Q * per_q)
+    rep = np.tile(np.repeat(qe.values, per_q), F)
+    perm = np.concatenate([np.concatenate([permnos[picks[f]].astype(float), np.full(5, np.nan)]) for f in range(F)])
+    perm = np.tile(perm.reshape(F, 1, per_q), (1, Q, 1)).ravel()
+    mval = np.where(np.isnan(perm), 5e6, rf.uniform(1, 20, len(perm)) * 1e6)
+    h = pd.DataFrame({"crsp_portno": port, "report_dt": rep, "permno": perm, "nbr_shares": 1e5, "market_val": mval})
+    h["eff_dt"] = h["report_dt"] + pd.Timedelta(days=30)
     h["date_available"] = h["eff_dt"]
-    w(h, "mf", "holdings", "year=all")
+    for y in sorted(set(pd.DatetimeIndex(h["report_dt"]).year)):
+        w(h[pd.DatetimeIndex(h["report_dt"]).year == y], "mf", "holdings", f"year={y}")
+    del h, port, rep, perm, mval
     # Intraday Indicators (only the canonical fields the pipeline needs); OI in dollars
     iid = pd.DataFrame({"date": np.repeat(dates.values, N), "permno": np.repeat(permnos[None], T, 0).ravel(),
                         "oi_dollar": (oi * 1e6).ravel(), "dollar_vol": (np.repeat(V[None], T, 0) * 1e6).ravel()})

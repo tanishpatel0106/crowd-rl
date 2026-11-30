@@ -21,42 +21,81 @@ def fund_flows(tna: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def flow_induced_pressure(holdings: pd.DataFrame, flows: pd.DataFrame, psi: float = 1.0,
-                          exclude_funds: set | None = None, extreme_only: float | None = None) -> pd.DataFrame:
-    """holdings: [fund, permno, date_available, dollars];  flows: [fund, date, tna, flow].
+def fip_matrix(holdings: pd.DataFrame, flows: pd.DataFrame, cols, psi: float = 1.0,
+               extreme_only: float | None = None, chunk_rows: int = 20_000_000, progress=None):
+    """Flow-induced pressure per (flow month, stock) as a dense matrix - scales to the full CRSP MF sample.
 
-    Each fund's most recent holdings that were *available* by the flow month are
-    used (as-of merge on availability date - no look-ahead).
-    extreme_only: if set (e.g. 0.05), only flows with |flow/TNA| above that
-    threshold count, as in the fire-sale literature.
-    Returns [permno, date, fip] in $M.
+    holdings: [fund, date_available, permno, dollars];  flows: [fund, date, tna, flow];  cols: stock order.
+    For every fund-month flow, the fund's most recent holdings snapshot *available* by that date is used
+    (as-of, no look-ahead), and FIP_{i,m} = psi * sum_j dollars_ij * flow_jm / TNA_jm.
+    Each snapshot's rows are located once by index arithmetic (no repeated joins against the holdings table).
+    Returns (months: PeriodIndex, F: array (n_months, N)).
     """
-    fl = flows.dropna(subset=["flow", "tna"]).copy()
-    if exclude_funds:
-        fl = fl[~fl["fund"].isin(exclude_funds)]
-    fl = fl[fl["tna"] > 0]
+    cols = pd.Index(cols)
+    fl = flows.dropna(subset=["flow", "tna"])
+    fl = fl[fl["tna"] > 0].copy()
     fl["rel"] = fl["flow"] / fl["tna"]
     if extreme_only is not None:
         fl = fl[fl["rel"].abs() >= extreme_only]
-    empty = pd.DataFrame(columns=["permno", "date", "fip"])
-    if fl.empty or holdings.empty:
-        return empty
-    # latest holdings snapshot available at each flow date (as-of merge per fund, vectorised)
-    snaps = holdings[["fund", "date_available"]].drop_duplicates()
     fl["date"] = pd.to_datetime(fl["date"])
-    snaps = snaps.assign(date_available=pd.to_datetime(snaps["date_available"]))
+    months = pd.PeriodIndex(sorted(fl["date"].dt.to_period("M").unique()), freq="M")
+    F = np.zeros((len(months), len(cols)))
+    if fl.empty or holdings.empty:
+        return months, F
+    h = holdings[["fund", "date_available", "permno", "dollars"]].copy()
+    h["date_available"] = pd.to_datetime(h["date_available"])
+    h["ci"] = cols.get_indexer(h["permno"])
+    h = h[h["ci"] >= 0].sort_values(["fund", "date_available"], kind="mergesort").reset_index(drop=True)
+    if h.empty:
+        return months, F
+    fv, dv = h["fund"].to_numpy(), h["date_available"].to_numpy()
+    brk = (fv[1:] != fv[:-1]) | (dv[1:] != dv[:-1])
+    starts = np.r_[0, np.flatnonzero(brk) + 1]
+    ends = np.r_[starts[1:], len(h)]
+    snaps = pd.DataFrame({"fund": fv[starts], "date_available": dv[starts], "sid": np.arange(len(starts))})
     m = pd.merge_asof(fl.sort_values("date"), snaps.sort_values("date_available"), left_on="date",
-                      right_on="date_available", by="fund", direction="backward").dropna(subset=["date_available"])
-    h = holdings[["fund", "date_available", "permno", "dollars"]].assign(
-        date_available=pd.to_datetime(holdings["date_available"]))
-    out = []
-    for _, g in m.groupby(m["date"].dt.to_period("M")):       # month chunks bound memory
-        j = g[["fund", "date_available", "date", "rel"]].merge(h, on=["fund", "date_available"])
-        j["fip"] = psi * j["dollars"] * j["rel"]
-        out.append(j.groupby(["permno", "date"], as_index=False)["fip"].sum())
-    if not out:
-        return empty
-    return pd.concat(out).groupby(["permno", "date"], as_index=False)["fip"].sum()
+                      right_on="date_available", by="fund", direction="backward").dropna(subset=["sid"])
+    if m.empty:
+        return months, F
+    sid = m["sid"].to_numpy().astype(np.int64)
+    rel = m["rel"].to_numpy()
+    mcode = months.get_indexer(m["date"].dt.to_period("M"))
+    cnt = ends[sid] - starts[sid]
+    ci, dollars = h["ci"].to_numpy(), h["dollars"].to_numpy(np.float64)
+    N = len(cols)
+    flat = np.zeros(len(months) * N)
+    # process flow rows in chunks so the gathered holdings never exceed chunk_rows at once
+    csum = np.cumsum(cnt)
+    lo = 0
+    while lo < len(sid):
+        hi = int(np.searchsorted(csum, (csum[lo - 1] if lo else 0) + chunk_rows, side="right"))
+        hi = max(hi, lo + 1)
+        c = cnt[lo:hi]
+        tot = int(c.sum())
+        if tot:
+            base = np.repeat(starts[sid[lo:hi]], c)
+            offs = np.arange(tot) - np.repeat(np.cumsum(c) - c, c)
+            idx = base + offs
+            w = psi * dollars[idx] * np.repeat(rel[lo:hi], c)
+            key = np.repeat(mcode[lo:hi], c) * N + ci[idx]
+            flat += np.bincount(key, weights=w, minlength=len(flat))
+        if progress is not None:
+            progress(hi, len(sid))
+        lo = hi
+    return months, flat.reshape(len(months), N)
+
+
+def flow_induced_pressure(holdings: pd.DataFrame, flows: pd.DataFrame, psi: float = 1.0,
+                          exclude_funds: set | None = None, extreme_only: float | None = None) -> pd.DataFrame:
+    """Long-format FIP [permno, date (month end of the flow), fip] - convenience wrapper over fip_matrix."""
+    fl = flows if not exclude_funds else flows[~flows["fund"].isin(exclude_funds)]
+    cols = pd.Index(sorted(pd.unique(holdings["permno"].dropna())))
+    months, F = fip_matrix(holdings, fl, cols, psi, extreme_only)
+    if not len(months):
+        return pd.DataFrame(columns=["permno", "date", "fip"])
+    nz = np.nonzero(F)
+    return pd.DataFrame({"permno": cols[nz[1]], "date": months[nz[0]].to_timestamp(how="end").normalize(),
+                         "fip": F[nz]})
 
 
 def estimate_psi(fip_unit: np.ndarray, oi: np.ndarray) -> float:

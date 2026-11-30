@@ -21,19 +21,41 @@ from .impact.coimpact_test import build_panel, gate_a
 from .wrds_io.links import cusip_to_permno, gvkey_to_permno
 
 
-def _rp(path) -> pd.DataFrame:
-    """read_parquet + convert Decimal columns (files written by earlier extractor versions) to float."""
+def _peak_gb() -> float:
+    """Peak resident memory of this process so far (GB)."""
+    import resource
+    import sys
+
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return r / 1024 ** 3 if sys.platform == "darwin" else r / 1024 ** 2     # bytes on macOS, KB on Linux
+
+
+def _rp(path, columns=None) -> pd.DataFrame:
+    """read_parquet (optionally only some columns) + convert Decimal/id columns to float/int."""
     from .wrds_io.plan import decimals_to_float
 
-    return decimals_to_float(pd.read_parquet(path))
+    if columns is not None:
+        import pyarrow.parquet as pq
+
+        have = set(pq.ParquetFile(path).schema_arrow.names)
+        columns = [c for c in columns if c in have]
+    return decimals_to_float(pd.read_parquet(path, columns=columns))
 
 
-def _read(root: Path, name: str) -> pd.DataFrame | None:
+def _read(root: Path, name: str, columns=None, reduce=None) -> pd.DataFrame | None:
+    """Read every parquet file under root/name, one file at a time: only `columns`, and `reduce(df)`
+    (filter / aggregate) applied per file so the full table never has to fit in memory."""
     p = root / name
     if not p.exists():
         return None
     files = sorted(p.rglob("*.parquet")) if p.is_dir() else [p]
-    frames = [x for x in (_rp(f) for f in files) if len(x)]
+    frames = []
+    for f in files:
+        x = _rp(f, columns)
+        if reduce is not None and len(x):
+            x = reduce(x)
+        if len(x):
+            frames.append(x)
     return pd.concat(frames, ignore_index=True) if frames else None
 
 
@@ -41,25 +63,42 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
     """CRSP/Compustat panels, investable universe, signals and canonical factor portfolios (shared by
     build-features, calibrate and replay so all three use identical data and signals)."""
     log("loading CRSP ...")
+    _l0 = lap
     start, end = pd.Timestamp(cfg["sample"]["start"]), pd.Timestamp(cfg["sample"]["end"])
     ucfg = cfg.get("universe", {})
     crsp = raw / "crsp"
-    dsf = _read(crsp, "dsf")
+    lo = start - pd.Timedelta(days=500)
+    dsf = _read(crsp, "dsf", columns=["permno", "date", "ret", "prc", "openprc", "vol", "shrout"],
+                reduce=lambda x: x[(x["date"] >= lo) & (x["date"] <= end)])
     names = _read(crsp, "dsenames")
     delist = _read(crsp, "dsedelist")
     dsi = _read(crsp, "dsi")
     if dsf is None or names is None:
         raise FileNotFoundError("CRSP daily file / names missing under data/raw/crsp - run `crowdrl extract` first")
-    dsf = dsf[(dsf["date"] >= start - pd.Timedelta(days=500)) & (dsf["date"] <= end)]
     P = daily_panels(dsf, names, delist)
     ret, prc, me, dvol = P["ret"], P["prc"], P["me"], P["dollar_vol"]
-    if "openprc" in dsf.columns:
-        op = dsf.assign(openprc=dsf["openprc"].abs()).pivot_table(index="date", columns="permno", values="openprc")
-        ret_oc = (prc / op.reindex_like(prc) - 1.0)
+    if "openprc" in P:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ret_oc = (prc / P["openprc"] - 1.0).replace([np.inf, -np.inf], np.nan)
     else:
         ret_oc = ret
+    del dsf, P
+    import gc
+
+    gc.collect()
     univ = universe_mask(me, prc, ucfg.get("top_n", 3000), ucfg.get("min_price", 5.0), ucfg.get("min_age_days", 252))
-    log(f"panels: {ret.shape[0]} days x {ret.shape[1]} permnos; mean universe size {univ.sum(1).mean():.0f}  [{lap()}]")
+    n_all = ret.shape[1]
+    # keep only stocks that are in the investable universe at some point in the sample (the universe itself was
+    # ranked on the full cross-section above); this is what bounds memory at full scale
+    in_sample = (ret.index >= start) & (ret.index <= end)
+    keep = univ.columns[univ.loc[in_sample].any(axis=0).values]
+    ret = ret[keep]
+    prc, me, dvol = (x[keep].astype(np.float32) for x in (prc, me, dvol))
+    ret_oc = ret_oc[keep].astype(np.float32) if ret_oc is not ret else ret
+    univ = univ[keep]
+    gc.collect()
+    log(f"panels: {ret.shape[0]} days x {len(keep)} permnos ever in the universe (of {n_all}); mean universe size "
+        f"{univ.loc[in_sample].sum(1).mean():.0f}  [{lap()}]")
 
     # ---------------- signals (known after close t -> used from t+1)
     sig = {"momentum": momentum_signal(ret), "reversal": reversal_signal(ret)}
@@ -97,7 +136,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     def _lap():
         dt = time.time() - _t[0]
         _t[0] = time.time()
-        return f"{dt:.0f}s"
+        return f"{dt:.0f}s, peak memory {_peak_gb():.1f} GB"
 
     M = market_panels(cfg, raw, log, _lap)
     ret, prc, me, dvol, ret_oc, univ = M["ret"], M["prc"], M["me"], M["dvol"], M["ret_oc"], M["univ"]
@@ -111,13 +150,24 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     sigma = ewma_vol(ret).loc[dates]
 
     # ---------------- order imbalance (Intraday Indicators)
-    iid = _read(raw, "taq_iid")
-    if iid is None:
+    oi_arr = np.full((len(dates), len(cols)), np.nan)
+    n_iid = [0]
+
+    def _iid_reduce(x):
+        if "permno" not in x.columns:
+            raise KeyError("taq_iid must carry permno (map it in configs/wrds.yaml or link symbols first)")
+        ti = dates.get_indexer(pd.to_datetime(x["date"]))
+        ci = cols.get_indexer(x["permno"])
+        ok = (ti >= 0) & (ci >= 0)
+        oi_arr[ti[ok], ci[ok]] = x["oi_dollar"].to_numpy(np.float64, na_value=np.nan)[ok]   # fill in place
+        n_iid[0] += int(ok.sum())
+        return x.iloc[:0]                                                                  # keep nothing
+
+    if not (raw / "taq_iid").exists():
         raise FileNotFoundError("data/raw/taq_iid missing - configure taq_iid in configs/wrds.yaml and extract")
-    if "permno" not in iid.columns:
-        raise KeyError("taq_iid must carry permno (map it in configs/wrds.yaml or link symbols first)")
-    oi = iid.pivot_table(index="date", columns="permno", values="oi_dollar").reindex(index=dates, columns=cols)
-    oi = oi * float(cfg.get("taq_iid", {}).get("dollar_scale", 1e-6))     # -> $M
+    _read(raw, "taq_iid", columns=["date", "permno", "oi_dollar"], reduce=_iid_reduce)
+    oi = pd.DataFrame(oi_arr * float(cfg.get("taq_iid", {}).get("dollar_scale", 1e-6)), index=dates, columns=cols)
+    del oi_arr
     log(f"order imbalance: {int(oi.notna().values.sum()):,} stock-days with data  [{_lap()}]")
     log("fund flow pressure (CRSP mutual funds) ...")
 
@@ -132,9 +182,20 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
                               (hdr["et_flag"].fillna("").astype(str).str.len() > 0), "crsp_fundno"])
         fl = fund_flows(tna)
         fl = fl[~fl["fund"].isin(passive)]
-        hold = _read(mf, "holdings")
         pm = _rp(mf / "portnomap.parquet")
-        if hold is not None:
+        h_lo = start - pd.Timedelta(days=400)
+        colset = set(cols)
+
+        def _hold_reduce(x):
+            x = x[x["permno"].isin(colset) & (x["report_dt"] >= h_lo) & (x["report_dt"] <= end)]
+            return pd.DataFrame({"fund": x["crsp_portno"].to_numpy(), "date_available": x["date_available"].to_numpy(),
+                                 "permno": x["permno"].to_numpy(),
+                                 "dollars": (x["market_val"].to_numpy(np.float64) / 1e6).astype(np.float32)})
+
+        log("  reading fund holdings (one year at a time) ...")
+        h = _read(mf, "holdings", columns=["crsp_portno", "report_dt", "date_available", "permno", "market_val"],
+                  reduce=_hold_reduce)
+        if h is not None:
             # Holdings are per portfolio (crsp_portno); flows/TNA are per share class (crsp_fundno).
             # Aggregate share-class flows and TNA to the portfolio, so FIP = sum_p dollars_ip / TNA_p * flow_p.
             pm = pm.assign(begdt=pd.to_datetime(pm["begdt"]),
@@ -143,30 +204,37 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
             fp = fp[(fp["date"] >= fp["begdt"]) & (fp["date"] <= fp["enddt"])].dropna(subset=["flow", "tna"])
             fp = fp.groupby(["crsp_portno", "date"], as_index=False)[["flow", "tna"]].sum()
             fp = fp.rename(columns={"crsp_portno": "fund"})
-            h = hold[hold["permno"].isin(cols)].rename(columns={"crsp_portno": "fund"})
-            h = h[(h["report_dt"] >= start - pd.Timedelta(days=400)) & (h["report_dt"] <= end)]
-            h = h.assign(dollars=h["market_val"] / 1e6)
+            fp = fp[(fp["date"] >= h_lo) & (fp["date"] <= end)]
+            log(f"  {len(h):,} holdings rows, {len(fp):,} portfolio-month flows; computing pressure ...")
             fip = _fip_daily(h, fp, dates, cols, psi=float(cfg.get("psi", 0.5)))
+            del h
             log(f"FIP: {fp['fund'].nunique():,} active portfolios; non-zero stock-days "
-                f"{(fip.fillna(0) != 0).values.sum():,}  [{_lap()}]")
+                f"{int((fip != 0).sum()):,}  [{_lap()}]")
 
     # ---------------- 13F anchors
     anchors = None
     anchor_quarters = 0
-    s34 = _read(raw / "tfn", "s34")
-    if s34 is not None and len(factors):
-        s34 = s34[(s34["rdate"] >= start - pd.Timedelta(days=200)) & (s34["rdate"] <= end)]
-        log(f"13F: {len(s34):,} manager holdings in window; totalling per security and quarter ...")
-        agg = s34.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
+    s_lo = start - pd.Timedelta(days=200)
+
+    def _s34_reduce(x):
+        x = x[(x["rdate"] >= s_lo) & (x["rdate"] <= end)]
+        return x.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
+
+    agg = None
+    if len(factors):
+        log("13F: totalling manager holdings per security and quarter (one file at a time) ...")
+        agg = _read(raw / "tfn", "s34", columns=["rdate", "cusip", "shares"], reduce=_s34_reduce)
+    if agg is not None:
+        agg = agg.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
         s = cusip_to_permno(agg, names, "rdate")
         log(f"13F: {len(agg):,} security-quarters, {len(s):,} linked to CRSP "
             f"({s.attrs.get('unmatched', 0):,} not in CRSP: ETFs, ADRs, etc.)")
         s = s[s["permno"].isin(cols)].copy()
         s["permno"] = s["permno"].astype("int64")
-        pr = prc.stack().rename("prc").reset_index()
-        pr["permno"] = pr["permno"].astype("int64")
-        s = pd.merge_asof(s.sort_values("rdate"), pr.sort_values("date"), left_on="rdate", right_on="date",
-                          by="permno", direction="backward")
+        # price on (or just before) each report date: only the quarter-end rows of the price panel are needed
+        rd = pd.DatetimeIndex(sorted(s["rdate"].unique()))
+        px = prc.reindex(index=prc.index.union(rd)).ffill().reindex(rd)
+        s["prc"] = px.to_numpy()[rd.get_indexer(s["rdate"]), px.columns.get_indexer(s["permno"])]
         s["dollars"] = s["shares"] * s["prc"] / 1e6
         inst = s.groupby(["rdate", "permno"])["dollars"].sum().unstack()
         held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()}
@@ -182,11 +250,11 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
 
     # ---------------- execution profile (estimated on the first third, then frozen)
     names_f = list(factors)
-    trade = {k: f["trade"].reindex(index=dates) for k, f in factors.items()}
-    held = {k: f["held"].reindex(index=dates) for k, f in factors.items()}
+    trade = {k: f["trade"] for k, f in factors.items()}        # full-index panels, read in place by the filter
+    held = {k: f["held"] for k, f in factors.items()}
     n0 = len(dates) // 3
     if "momentum" in factors:
-        omega = estimate_profile(oi.values[:n0], trade["momentum"].values[:n0],
+        omega = estimate_profile(oi.values[:n0], trade["momentum"].reindex(index=dates[:n0]).to_numpy(),
                                  factors["momentum"]["formation"].reindex(dates).fillna(False).values[:n0])
     else:
         omega = default_profile()
@@ -196,8 +264,10 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     kappa0 = np.array([cfg.get("kappa0", {}).get(k, 1000.0) for k in names_f], float)
     log(f"crowd filter over {len(dates)} days ...")
     size = me.shift(1).reindex(index=dates, columns=cols)
+    qhat_mm = np.lib.format.open_memmap(out / "q_hat.npy", mode="w+", dtype=np.float32, shape=(len(dates), 5, len(cols)))
     res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose, size=size,
-                           universe=univ.reindex(index=dates, columns=cols))
+                           universe=univ.reindex(index=dates, columns=cols), qhat_out=qhat_mm)
+    qhat_mm.flush()
     log(f"crowd filter done; measurement-noise scale {res['r_scale'].iloc[-1]:.2f}  [{_lap()}]")
     if res["skip_reasons"]:
         log(f"daily regressions skipped: {res['skip_reasons']}")
@@ -214,11 +284,10 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     res["p_unwind"].to_frame("p_unwind").to_parquet(out / "p_unwind.parquet")
     res["readings"].set_index("date").to_parquet(out / "kappa_readings.parquet")
     res["r_scale"].to_frame("r_scale").to_parquet(out / "noise_scale.parquet")
-    qh0 = pd.DataFrame(res["q_hat"][:, 0], index=dates, columns=cols)
-    qh0.to_parquet(out / "q_hat_h0.parquet")
-    np.save(out / "q_hat.npy", res["q_hat"])
+    qh0 = pd.DataFrame(np.asarray(res["q_hat"][:, 0]), index=dates, columns=cols)
+    qh0.to_parquet(out / "q_hat_h0.parquet")                 # q_hat.npy (all horizons) was written as it ran
     for k in names_f:
-        trade[k].to_parquet(out / f"trade_{k}.parquet")
+        trade[k].reindex(index=dates).to_parquet(out / f"trade_{k}.parquet")
     V.to_parquet(out / "adv.parquet")
     sigma.to_parquet(out / "sigma.parquet")
     oi.to_parquet(out / "oi.parquet")
@@ -227,8 +296,10 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     # ---------------- Gate A: co-impact test
     split = dates[int(len(dates) * float(cfg.get("gate_a_split", 0.6)))]
     gate = {}
+    univ_s = univ.reindex(index=dates, columns=cols)
     for tr in ["linear", "sqrt"]:
-        panel = build_panel(ret_oc.reindex(index=dates, columns=cols), oi, qh0, V, controls={"vol": sigma}, transform=tr)
+        panel = build_panel(ret_oc.reindex(index=dates, columns=cols), oi, qh0, V, controls={"vol": sigma}, transform=tr,
+                            rows=univ_s)
         gate[tr] = gate_a(panel, split, control_cols=["vol"])
         gate[tr]["valid"] = not issues
         gate[tr]["validity_issues"] = issues
@@ -293,22 +364,18 @@ def _diagnostics(res, factors, dates, names_f, kappa0, anchors, anchor_quarters:
     return diag, issues
 
 
-def _fip_daily(holdings: pd.DataFrame, flows: pd.DataFrame, dates, cols, psi: float) -> pd.DataFrame:
-    """Monthly FIP from the latest available holdings, applied as a daily forecast during the NEXT month
-    (flows for month m are known at its end): fip_daily = FIP_m / trading days in month m+1."""
-    from .crowd.fund_flow_pressure import flow_induced_pressure
+def _fip_daily(holdings: pd.DataFrame, flows: pd.DataFrame, dates, cols, psi: float) -> np.ndarray:
+    """Daily FIP forecast (T, N) float32: flows of month m are known at its end, so FIP_m is spread evenly over
+    the trading days of month m+1."""
+    from .crowd.fund_flow_pressure import fip_matrix
 
-    f = flow_induced_pressure(holdings[["fund", "permno", "date_available", "dollars"]],
-                              flows[["fund", "date", "tna", "flow"]], psi=psi)
-    out = pd.DataFrame(0.0, index=dates, columns=cols)
-    if f.empty:
+    months, F = fip_matrix(holdings, flows, cols, psi=psi)
+    out = np.zeros((len(dates), len(cols)), np.float32)
+    if not len(months):
         return out
-    f["month"] = pd.to_datetime(f["date"]).dt.to_period("M") + 1
     per = pd.DatetimeIndex(dates).to_period("M")
-    for m, g in f.groupby("month"):
-        mask = per == m
-        if not mask.any():
-            continue
-        v = g.set_index("permno")["fip"].reindex(cols).fillna(0.0).values / mask.sum()
-        out.loc[mask] = v
+    src = months.get_indexer(per - 1)                       # flows of the previous month
+    ndays = pd.Series(1, index=per).groupby(level=0).transform("sum").to_numpy()
+    ok = src >= 0
+    out[ok] = (F[src[ok]] / ndays[ok, None]).astype(np.float32)
     return out

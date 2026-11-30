@@ -27,19 +27,36 @@ def _ols_cluster(y, X, groups):
 
 
 def build_panel(ret: pd.DataFrame, oi: pd.DataFrame, qhat: pd.DataFrame, V: pd.DataFrame,
-                controls: dict[str, pd.DataFrame] | None = None, transform: str = "linear") -> pd.DataFrame:
-    """transform="linear" is the spec's regression; "sqrt" uses sign(z)sqrt|z| for both flows, matching
+                controls: dict[str, pd.DataFrame] | None = None, transform: str = "linear",
+                rows: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Stock-day regression panel (built with numpy: tens of millions of stock-days fit in memory).
+
+    transform="linear" is the spec's regression; "sqrt" uses sign(z)sqrt|z| for both flows, matching
     the square-root impact model.  With concave impact and lumpy crowd flow the linear version can
-    understate the crowd effect (large crowd trades sit on the flat part of the curve), so report both."""
+    understate the crowd effect (large crowd trades sit on the flat part of the curve), so report both.
+    rows: optional boolean panel (e.g. the investable universe) restricting which stock-days enter.
+    Stock-days with any missing input are dropped, never imputed.
+    """
     f = (lambda z: np.sign(z) * np.sqrt(np.abs(z))) if transform == "sqrt" else (lambda z: z)
-    cols = {"r": ret, "oi_v": f(oi / V), "q_v": f(qhat / V)}
+    idx, cols = ret.index, ret.columns
+    al = lambda df: df.reindex(index=idx, columns=cols).to_numpy(dtype=np.float64)
+    Vv = al(V)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        data = {"r": al(ret), "oi_v": f(al(oi) / Vv), "q_v": f(al(qhat) / Vv)}
+    del Vv
     for k, v in (controls or {}).items():
-        cols[k] = v
-    df = pd.concat({k: v.stack() for k, v in cols.items()}, axis=1)
-    df.index.names = ["date", "permno"]
-    df = df.replace([np.inf, -np.inf], np.nan).dropna()   # drop, never impute
-    df["inter"] = df["oi_v"] * df["q_v"]
-    return df.reset_index()
+        data[k] = al(v)
+    ok = np.ones(data["r"].shape, bool)
+    for v in data.values():
+        ok &= np.isfinite(v)
+    if rows is not None:
+        ok &= rows.reindex(index=idx, columns=cols).fillna(False).to_numpy(dtype=bool)
+    ti, ci = np.nonzero(ok)
+    out = pd.DataFrame({"date": idx.to_numpy()[ti], "permno": cols.to_numpy()[ci]})
+    for k, v in data.items():
+        out[k] = v[ok]
+    out["inter"] = out["oi_v"] * out["q_v"]
+    return out
 
 
 def coimpact_regression(panel: pd.DataFrame, control_cols: list[str] | None = None) -> dict:

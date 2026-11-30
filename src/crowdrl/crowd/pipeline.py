@@ -9,9 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from ..factors.trade_vectors import apply_execution_profile
 from .cross_section import daily_kappa_readings
-from .forecast import forecast_path
 from .imm_filter import IMMConfig, IMMFilter
 
 
@@ -78,21 +76,70 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
                      beta_mkt: pd.DataFrame | None = None, anchors: pd.DataFrame | None = None,
                      rw_frac: float = 0.004, unwind_speed: float = 0.08, horizon: int = 5, progress: bool = False,
                      size: pd.DataFrame | None = None, adapt_noise: bool = True,
-                     universe: pd.DataFrame | None = None) -> dict:
+                     universe: pd.DataFrame | None = None, qhat_out: np.ndarray | None = None) -> dict:
     """Run the IMM filter day by day (causal).
 
     size:        lagged market cap panel; with it each daily regression controls for market-wide flow
                  (intercept + size-proportional flow).
     adapt_noise: OLS standard errors ignore cross-stock correlation in order imbalance and understate
                  measurement noise; scale R by a causal running estimate of the innovation variance.
+    qhat_out:    optional (T, H, N) array (e.g. a memory-mapped .npy) the crowd forecasts are written into.
+    Memory: rebalance trades are kept only on formation dates, execution-smoothed trades are built day by day,
+    and holdings are read in place from the factor panels, so the full sample fits on a laptop.
     """
     names = list(trade)
     K = len(names)
     dates, permnos = oi.index, oi.columns
     T, N = len(dates), len(permnos)
-    d = np.stack([trade[k].reindex(index=dates, columns=permnos).fillna(0.0).values for k in names])
-    h = np.stack([held[k].reindex(index=dates, columns=permnos).fillna(0.0).values for k in names])
-    X = np.stack([apply_execution_profile(d[k], omega) for k in range(K)])
+    S = len(omega)
+
+    def _arr(df, dtype=np.float64):
+        """(T, N) values aligned to dates x permnos without copying when already aligned."""
+        if df is None:
+            return None
+        if isinstance(df, np.ndarray):
+            return df
+        if df.index.equals(dates) and df.columns.equals(permnos):
+            return df.to_numpy(dtype=dtype, copy=False)
+        return df.reindex(index=dates, columns=permnos).to_numpy(dtype=dtype)
+
+    def _rows(df):
+        """Factor panel values (any date index) + row position of each sample date (-1 = missing)."""
+        if not df.columns.equals(permnos):
+            df = df.reindex(columns=permnos)
+        a = df.to_numpy(copy=False)
+        return a, df.index.get_indexer(dates)
+
+    # rebalance trades are non-zero only on formation dates: keep those rows only (sparse in time)
+    d_rows: dict = {}
+    for k, name in enumerate(names):
+        a, pos = _rows(trade[name])
+        for t in np.flatnonzero(pos >= 0):
+            row = np.nan_to_num(a[pos[t]])
+            if np.any(row != 0):
+                d_rows.setdefault(t, np.zeros((K, N)))[k] = row
+    held_src = [_rows(held[name]) for name in names]
+    zeros_kn = np.zeros((K, N))
+
+    def d_at(t):
+        return d_rows.get(t, zeros_kn)
+
+    def h_at(t):
+        out = np.zeros((K, N))
+        if t < 0:
+            return out
+        for k, (a, pos) in enumerate(held_src):
+            if pos[t] >= 0:
+                out[k] = np.nan_to_num(a[pos[t]])
+        return out
+
+    def X_at(t):
+        x = np.zeros((K, N))
+        for s_ in range(S):
+            if t - s_ >= 0 and (t - s_) in d_rows:
+                x += omega[s_] * d_rows[t - s_]
+        return x
+
     imm = IMMFilter(IMMConfig(K=K, q_normal=(rw_frac * kappa0) ** 2, q_unwind=4 * (rw_frac * kappa0) ** 2,
                               unwind_speed=unwind_speed), kappa0=kappa0, var0=(0.5 * kappa0) ** 2)
     anchors = anchors.sort_values("date_available") if anchors is not None and len(anchors) else None
@@ -100,13 +147,17 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
     out_k = np.zeros((T, K))
     out_v = np.zeros((T, K))
     out_p = np.zeros(T)
-    qhat = np.zeros((T, horizon, N))
+    qhat = qhat_out if qhat_out is not None else np.zeros((T, horizon, N), np.float32)
     readings = []
-    Vv = V.reindex(index=dates, columns=permnos).values
-    fip_v = fip.reindex(index=dates, columns=permnos).fillna(0.0).values if fip is not None else None
-    size_v = size.reindex(index=dates, columns=permnos).values if size is not None else None
-    univ_v = (universe.reindex(index=dates, columns=permnos).fillna(False).values.astype(bool)
-              if universe is not None else None)
+    oi_v = _arr(oi)
+    Vv = _arr(V)
+    fip_v = None
+    if fip is not None:
+        fip_v = fip if isinstance(fip, np.ndarray) else np.nan_to_num(_arr(fip))
+    size_v = _arr(size) if size is not None else None
+    univ_v = None
+    if universe is not None:
+        univ_v = universe if isinstance(universe, np.ndarray) else _arr(universe.fillna(False).astype(bool), bool)
     from collections import Counter
 
     skip_reasons: Counter = Counter()
@@ -121,12 +172,22 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
         s = imm.summary()
         out_k[t], out_v[t], out_p[t] = s["kappa_mean"], s["kappa_var"], s["p_unwind"]
         f_t = fip_v[t] if fip_v is not None else None
-        # capital cannot be negative: forecasts use the posterior mean floored at zero
-        qhat[t] = forecast_path(t, d, h, omega, np.maximum(s["kappa_mean"], 0.0), s["p_unwind"], unwind_speed,
-                                horizon, f_t)
+        # crowd-flow forecast for days t..t+H-1 from formations already known at t; capital floored at zero
+        kap = np.maximum(s["kappa_mean"], 0.0)
+        unwind = -s["p_unwind"] * unwind_speed * (kap @ h_at(t))
+        for hh in range(horizon):
+            acc = unwind.copy()
+            for s_ in range(S):
+                src = t + hh - s_
+                if 0 <= src <= t and src in d_rows:
+                    acc += omega[s_] * (kap @ d_rows[src])
+            if f_t is not None:
+                acc += f_t
+            qhat[t, hh] = acc
         # today's measurements (enter the filter after trading)
-        y = oi.values[t]
-        regs = np.concatenate([X[:, t].T, h[:, t - 1].T if t > 0 else np.zeros((N, K))], axis=1)
+        y = oi_v[t]
+        Xt = X_at(t)
+        regs = np.concatenate([Xt.T, h_at(t - 1).T], axis=1)
         controls = []
         if fip is not None:
             controls.append(fip_v[t])
@@ -144,7 +205,7 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
             Vt = np.maximum(Vt, np.nanpercentile(ref, 1))
         w = 1.0 / Vt ** 2
         use = rows if rows is not None else np.ones(N, bool)
-        active_days += (np.abs(X[:, t][:, use]).max(axis=1) > 1e-10) if use.any() else 0
+        active_days += (np.abs(Xt[:, use]).max(axis=1) > 1e-10) if use.any() else 0
         info = {}
         beta, se, active = daily_kappa_readings(y, regs, C, w, rows=rows, info=info)
         reason = info.get("reason", "ok")

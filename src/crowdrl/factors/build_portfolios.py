@@ -20,24 +20,49 @@ ACCOUNTING_LAG_MONTHS = 6
 
 # ---------------------------------------------------------------- universe
 def daily_panels(dsf: pd.DataFrame, names: pd.DataFrame, delist: pd.DataFrame | None = None) -> dict:
-    """Pivot CRSP daily file to wide panels with share-code / exchange filters.
+    """CRSP daily file (long) -> wide panels with share-code / exchange filters, built for full-sample scale.
 
-    Delisting returns are compounded into the last return when available.
+    Each stock-day is matched to the single CRSP name record in force (as-of join: no row multiplication),
+    common stocks on NYSE/AMEX/NASDAQ are kept, delisting returns are compounded into the last return, and
+    the panels are filled by direct indexing (no pivot tables).  Returns ret (float64) and prc, me (\$M),
+    dollar_vol (\$M) and, when present, openprc (float32), indexed by date x permno.
     """
-    d = dsf.copy()
-    d["prc"] = d["prc"].abs()
+    n = len(dsf)
+    key = pd.DataFrame({"date": dsf["date"].to_numpy(), "permno": dsf["permno"].to_numpy(), "_i": np.arange(n)})
+    nm = names[["permno", "namedt", "nameendt", "shrcd", "exchcd"]].dropna(subset=["namedt", "permno"]).copy()
+    nm["permno"] = nm["permno"].astype(key["permno"].dtype)
+    m = pd.merge_asof(key.sort_values("date"), nm.sort_values("namedt"), left_on="date", right_on="namedt",
+                      by="permno", direction="backward")
+    ok = ((m["date"] <= m["nameendt"].fillna(pd.Timestamp("2099-12-31"))) & m["shrcd"].isin([10, 11])
+          & m["exchcd"].isin([1, 2, 3])).to_numpy()
+    keep = np.zeros(n, bool)
+    keep[m["_i"].to_numpy()[ok]] = True
+    del m, nm
+    ret = dsf["ret"].to_numpy(np.float64, na_value=np.nan).copy()
     if delist is not None and len(delist):
-        dl = delist.rename(columns={"dlstdt": "date"})[["permno", "date", "dlret"]]
-        d = d.merge(dl, on=["permno", "date"], how="left")
-        d["ret"] = np.where(d["dlret"].notna(), (1 + d["ret"].fillna(0)) * (1 + d["dlret"]) - 1, d["ret"])
-    nm = names[["permno", "namedt", "nameendt", "shrcd", "exchcd"]]
-    d = d.merge(nm, on="permno", how="left")
-    d = d[(d["date"] >= d["namedt"]) & (d["date"] <= d["nameendt"])]
-    d = d[d["shrcd"].isin([10, 11]) & d["exchcd"].isin([1, 2, 3])]
-    d["me"] = d["prc"] * d["shrout"] / 1e3            # $M (shrout in thousands)
-    d["dollar_vol"] = d["prc"] * d["vol"] / 1e6        # $M
-    piv = lambda c: d.pivot_table(index="date", columns="permno", values=c, aggfunc="last")
-    return {"ret": piv("ret"), "prc": piv("prc"), "me": piv("me"), "dollar_vol": piv("dollar_vol")}
+        dl = delist.rename(columns={"dlstdt": "date"})[["permno", "date", "dlret"]].dropna(subset=["dlret"])
+        dl["permno"] = dl["permno"].astype(key["permno"].dtype)
+        j = key.merge(dl, on=["permno", "date"], how="inner")
+        i = j["_i"].to_numpy()
+        ret[i] = (1 + np.nan_to_num(ret[i])) * (1 + j["dlret"].to_numpy(np.float64)) - 1
+    del key
+    di, dates = pd.factorize(dsf["date"].to_numpy()[keep], sort=True)
+    pi, perms = pd.factorize(dsf["permno"].to_numpy()[keep], sort=True)
+    T, N = len(dates), len(perms)
+    idx, cols = pd.DatetimeIndex(dates, name="date"), pd.Index(perms, name="permno")
+
+    def panel(vals, dtype):
+        a = np.full((T, N), np.nan, dtype)
+        a[di, pi] = vals[keep]
+        return pd.DataFrame(a, index=idx, columns=cols)
+
+    prc = np.abs(dsf["prc"].to_numpy(np.float64, na_value=np.nan))
+    out = {"ret": panel(ret, np.float64), "prc": panel(prc, np.float32),
+           "me": panel(prc * dsf["shrout"].to_numpy(np.float64, na_value=np.nan) / 1e3, np.float32),
+           "dollar_vol": panel(prc * dsf["vol"].to_numpy(np.float64, na_value=np.nan) / 1e6, np.float32)}
+    if "openprc" in dsf.columns:
+        out["openprc"] = panel(np.abs(dsf["openprc"].to_numpy(np.float64, na_value=np.nan)), np.float32)
+    return out
 
 
 def universe_mask(me: pd.DataFrame, prc: pd.DataFrame, top_n: int = 3000, min_price: float = 5.0,
@@ -51,14 +76,15 @@ def universe_mask(me: pd.DataFrame, prc: pd.DataFrame, top_n: int = 3000, min_pr
 
 # ---------------------------------------------------------------- signals
 def momentum_signal(ret: pd.DataFrame) -> pd.DataFrame:
-    """12-1 month momentum: compounded return over t-252..t-21 (known after close t)."""
-    lr = np.log1p(ret)
+    """12-1 month momentum: compounded return over t-252..t-21 (known after close t).
+    Returns of -100% (delisting) are floored at -99% so log(1 + r) stays finite."""
+    lr = np.log1p(ret.clip(lower=-0.99))
     s = lr.rolling(231, min_periods=200).sum().shift(21)
     return s
 
 
 def reversal_signal(ret: pd.DataFrame, window: int = 5) -> pd.DataFrame:
-    return -np.log1p(ret).rolling(window, min_periods=window).sum()
+    return -np.log1p(ret.clip(lower=-0.99)).rolling(window, min_periods=window).sum()
 
 
 def low_risk_signal(ret: pd.DataFrame, mkt: pd.Series, window: int = 252) -> pd.DataFrame:
@@ -122,7 +148,9 @@ def formation_flags(dates, kind: str) -> np.ndarray:
 
 def build_factor(signal: pd.DataFrame, ret: pd.DataFrame, universe: pd.DataFrame, kind: str, sign: int = 1,
                  quantile: float | None = 0.3) -> dict:
-    """Target weights (on formation dates), held weights and trade vectors (date x permno)."""
+    """Held weights and trade vectors (date x permno, float32) and formation flags.
+
+    Targets are only formed on formation dates; they are not kept as a full panel (memory at full scale)."""
     sig = (sign * signal).where(universe)
     form = formation_flags(signal.index, kind)
     targets = np.full(sig.shape, np.nan)
@@ -133,8 +161,9 @@ def build_factor(signal: pd.DataFrame, ret: pd.DataFrame, universe: pd.DataFrame
         else:
             form[t] = False
     held, d = trade_vectors(targets, ret.reindex_like(sig).values, form)
-    mk = lambda a: pd.DataFrame(a, index=sig.index, columns=sig.columns)
-    return {"target": mk(targets), "held": mk(held), "trade": mk(d), "formation": pd.Series(form, index=sig.index)}
+    del targets
+    mk = lambda a: pd.DataFrame(a.astype(np.float32), index=sig.index, columns=sig.columns)
+    return {"held": mk(held), "trade": mk(d), "formation": pd.Series(form, index=sig.index)}
 
 
 def sp500_index_trades(sp: pd.DataFrame, me: pd.DataFrame) -> pd.DataFrame:
