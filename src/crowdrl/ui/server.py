@@ -156,7 +156,8 @@ def create_app(root: Path = ROOT):
         if meta is None:
             return ok(None)
         out = {"meta": meta, "gate_a": gate, "event_time": _json(f / "event_time.json"),
-               "robustness": _json(f / "robustness.json"), "gate_components": _json(f / "gate_a_components.json")}
+               "robustness": _json(f / "robustness.json"), "gate_components": _json(f / "gate_a_components.json"),
+               "gate_known_index": _json(f / "gate_a_known_index.json")}
 
         def read(name):
             p = f / name

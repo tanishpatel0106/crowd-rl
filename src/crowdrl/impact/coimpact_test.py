@@ -96,18 +96,24 @@ def gate_a_panels(ret: pd.DataFrame, oi: pd.DataFrame, qhat: pd.DataFrame, V: pd
     names = ["const", "oi_v", "q_v", "inter"] + [k for k, _ in ctl]
     k = len(names)
     split_date = pd.Timestamp(split_date)
-    al = lambda df, sl: df.reindex(columns=cols).iloc[sl].to_numpy(dtype=np.float64)
-    rows_al = rows.reindex(index=idx, columns=cols).fillna(False) if rows is not None else None
+
+    def _al(df):                                   # align once (no copy when already aligned)
+        return df if df.index.equals(idx) and df.columns.equals(cols) else df.reindex(index=idx, columns=cols)
+
+    Va, oa, qa = _al(V), _al(oi), _al(qhat)
+    ca = [_al(c) for _, c in ctl]
+    rows_al = _al(rows).fillna(False) if rows is not None else None
+    np_ = lambda df, sl: df.iloc[sl].to_numpy(dtype=np.float64)
 
     def blocks():
         for b0 in range(0, len(idx), block):
             sl = slice(b0, min(b0 + block, len(idx)))
-            Vv = al(V.reindex(index=idx), sl)
+            Vv = np_(Va, sl)
             with np.errstate(divide="ignore", invalid="ignore"):
-                y = al(ret, sl)
-                o = f(al(oi.reindex(index=idx), sl) / Vv)
-                q = f(al(qhat.reindex(index=idx), sl) / Vv)
-            cs = [al(c.reindex(index=idx), sl) for _, c in ctl]
+                y = np_(ret, sl)
+                o = f(np_(oa, sl) / Vv)
+                q = f(np_(qa, sl) / Vv)
+            cs = [np_(c, sl) for c in ca]
             ok = np.isfinite(y) & np.isfinite(o) & np.isfinite(q)
             for c in cs:
                 ok &= np.isfinite(c)
@@ -120,28 +126,31 @@ def gate_a_panels(ret: pd.DataFrame, oi: pd.DataFrame, qhat: pd.DataFrame, V: pd
                 X = np.column_stack([np.ones(m.sum()), o[j, m], q[j, m], o[j, m] * q[j, m]] + [c[j, m] for c in cs])
                 yield idx[sl.start + j], X, y[j, m]
 
+    # in-sample and out-of-sample fitted together: pass 1 = X'X, X'y; pass 2 = clustered meat
+    acc = {s_: {"XtX": np.zeros((k, k)), "Xty": np.zeros(k), "n": 0, "G": 0, "meat": np.zeros((k, k))}
+           for s_ in (True, False)}
+    for d, X, y in blocks():
+        a = acc[bool(d < split_date)]
+        a["XtX"] += X.T @ X
+        a["Xty"] += X.T @ y
+        a["n"] += len(y)
+        a["G"] += 1
+    beta = {s_: (np.linalg.lstsq(a["XtX"], a["Xty"], rcond=None)[0] if a["n"] > k else None) for s_, a in acc.items()}
+    for d, X, y in blocks():
+        s_ = bool(d < split_date)
+        if beta[s_] is not None:
+            sc = X.T @ (y - X @ beta[s_])
+            acc[s_]["meat"] += np.outer(sc, sc)
+
     def fit(in_sample: bool):
-        sel = (lambda d: d < split_date) if in_sample else (lambda d: d >= split_date)
-        XtX, Xty, n, G = np.zeros((k, k)), np.zeros(k), 0, 0
-        for d, X, y in blocks():
-            if sel(d):
-                XtX += X.T @ X
-                Xty += X.T @ y
-                n += len(y)
-                G += 1
-        if n <= k:
-            return {nm: {"coef": np.nan, "se": np.nan, "t": np.nan} for nm in names}, n
-        beta = np.linalg.lstsq(XtX, Xty, rcond=None)[0]
-        meat = np.zeros((k, k))
-        for d, X, y in blocks():
-            if sel(d):
-                s = X.T @ (y - X @ beta)
-                meat += np.outer(s, s)
-        inv = np.linalg.pinv(XtX)
-        adj = G / max(G - 1, 1) * (n - 1) / max(n - k, 1)
-        se = np.sqrt(np.maximum(np.diag(adj * inv @ meat @ inv), 0))
-        return {nm: {"coef": float(b), "se": float(s), "t": float(b / s) if s > 0 else np.nan}
-                for nm, b, s in zip(names, beta, se)}, n
+        a, b = acc[in_sample], beta[in_sample]
+        if b is None:
+            return {nm: {"coef": np.nan, "se": np.nan, "t": np.nan} for nm in names}, a["n"]
+        inv = np.linalg.pinv(a["XtX"])
+        adj = a["G"] / max(a["G"] - 1, 1) * (a["n"] - 1) / max(a["n"] - k, 1)
+        se = np.sqrt(np.maximum(np.diag(adj * inv @ a["meat"] @ inv), 0))
+        return {nm: {"coef": float(bb), "se": float(ss), "t": float(bb / ss) if ss > 0 else np.nan}
+                for nm, bb, ss in zip(names, b, se)}, a["n"]
 
     res_in, n_in = fit(True)
     res_oos, n_oos = fit(False)

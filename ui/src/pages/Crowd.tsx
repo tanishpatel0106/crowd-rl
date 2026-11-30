@@ -81,6 +81,47 @@ function GateComponents({ c }: { c: any }) {
   );
 }
 
+const INDEX_LABEL: Record<string, string> = {
+  sp500: "S&P 500 additions and deletions", russell1000: "Russell 1000 reconstitution",
+  russell2000: "Russell 2000 reconstitution", all_index_events: "All index events together",
+};
+
+function KnownIndexGate({ g, m }: { g: any; m: any }) {
+  const tests = Object.entries(g.tests || {}) as [string, any][];
+  const cal: string[] = m.calendar_strategies || [];
+  return (
+    <BentoCard span="" eyebrow={`Index-fund trades are known ex ante; out of sample from ${g.split}`} title="Gate A with known index-fund capital (positive control)">
+      <div className="-mx-1 overflow-x-auto px-1">
+        <table className="w-full min-w-[620px] text-sm tabular-nums">
+          <thead><tr className="text-left text-xs text-neutral-500"><th className="py-1 font-medium">Crowd</th>
+            <th className="text-right font-medium">event days (OOS)</th>
+            <th className="text-right font-medium">Gate A linear (OOS t)</th><th className="text-right font-medium">Gate A sqrt (OOS t)</th>
+            <th className="text-right font-medium">sqrt in-sample t</th></tr></thead>
+          <tbody>{tests.map(([k, r]) => (
+            <tr key={k} className="border-t border-white/[0.05]">
+              <td className="py-2 pr-3 text-neutral-200">{INDEX_LABEL[k] || k}</td>
+              <td className="text-right text-neutral-400">{fmtInt(r.event_days)} ({fmtInt(r.oos_event_days)})</td>
+              {["linear", "sqrt"].map((tr) => (
+                <td key={tr} className="text-right">
+                  <span className="mr-2">{tStr(r[tr]?.out_of_sample?.q_v?.t)}</span>
+                  <Pill tone={r[tr]?.gate_A_passed ? "ok" : "bad"}>{r[tr]?.gate_A_passed ? "passes" : "fails"}</Pill>
+                </td>
+              ))}
+              <td className="text-right text-neutral-400">{tStr(r.sqrt?.in_sample?.q_v?.t)}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+      {cal.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-2 text-xs">
+          {cal.map((k) => <Pill key={k} tone="warn">{k}: order-flow filter {fmtM(m.kappa_last?.[k] ?? 0)} vs prior {fmtM(m.kappa_prior?.[k] ?? 0)}</Pill>)}
+        </div>
+      )}
+      <p className="mt-3 text-xs text-neutral-500">Index funds trade in the closing auction, which Lee–Ready-signed order imbalance does not see: the order-flow filter (amber) puts their capital orders of magnitude below public estimates, so it fails this positive control and its factor-capital estimates cannot be read as bounds. Here the index trades enter with constant capital instead; for a single index the t-statistic does not depend on that capital. The combined row uses the configured priors for relative sizes.</p>
+    </BentoCard>
+  );
+}
+
 function Robustness({ rob, factors }: { rob: Record<string, any>; factors: string[] }) {
   const ms = Object.keys(rob);
   return (
@@ -195,6 +236,8 @@ export default function Crowd() {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {Object.entries(f.gate_a || {}).map(([k, g]: any) => <GateCard key={k} name={k} g={g} />)}
       </div>
+
+      {f.gate_known_index && <KnownIndexGate g={f.gate_known_index} m={m} />}
 
       {f.gate_components && <GateComponents c={f.gate_components} />}
 

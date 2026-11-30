@@ -180,6 +180,16 @@ def test_index_event_crowd_is_recovered_and_drives_gate_a(tmp_path):
     assert comp["index_events"]["sqrt"]["gate_A_passed"]
     assert not comp["factors_and_fip"]["sqrt"]["gate_A_passed"]
     assert res["gate_a"]["sqrt"]["gate_A_passed"]
+    from crowdrl.gate_a_index import gate_a_known_index
+
+    known = gate_a_known_index(cfg, tmp_path / "raw", tmp_path / "feat", verbose=False)["tests"]
+    assert known["russell2000"]["sqrt"]["gate_A_passed"]
+    # scale-free: the same t with 10x the capital
+    cfg10 = {**cfg, "kappa0": {**cfg["kappa0"], "russell2000": 30000}}
+    k10 = gate_a_known_index(cfg10, tmp_path / "raw", tmp_path / "feat", verbose=False)["tests"]
+    for tr in ["linear", "sqrt"]:
+        assert abs(k10["russell2000"][tr]["out_of_sample"]["q_v"]["t"]
+                   - known["russell2000"][tr]["out_of_sample"]["q_v"]["t"]) < 1e-6
     et = json.loads((tmp_path / "feat" / "event_time.json").read_text())["factors"]["russell2000"]
     assert abs(et["real"]["window"]["mean"] / 5000 - 1) < 0.15 and et["real"]["window"]["t"] > 10
     assert abs(et["placebo"]["window"]["t"]) < 3
