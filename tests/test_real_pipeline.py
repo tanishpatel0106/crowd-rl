@@ -77,6 +77,16 @@ def test_crowd_capital_is_credible_with_size_tilted_13f(tmp_path):
     assert k[["reversal", "low_risk"]].iloc[63:].abs().max().max() < 150  # zero-capital strategies settle near 0
     assert res["meta"]["valid"], res["meta"]["validity_issues"]
     assert res["gate_a"]["sqrt"]["gate_A_passed"]
+    # event study: the planted momentum crowd shows up at real formation dates and not at placebo dates
+    et = json.loads((tmp_path / "feat" / "event_time.json").read_text())["factors"]
+    real, plac = et["momentum"]["real"]["window"], et["momentum"]["placebo"]["window"]
+    assert abs(real["mean"] / 3000 - 1) < 0.15 and real["t"] > 10
+    assert abs(plac["t"]) < 3 and abs(plac["mean"]) < 150
+    assert abs(et["low_risk"]["real"]["window"]["t"]) < 3
+    # robustness: same filter + Gate A on institution-size and WRDS-signed imbalance
+    rob = json.loads((tmp_path / "feat" / "robustness.json").read_text())
+    assert set(rob) == {"oi_dollar", "oi_dollar_inst", "oi_dollar_wrds"}
+    assert rob["oi_dollar_wrds"]["gate_a"]["sqrt"]["passed"]
 
 
 def test_short_sample_is_flagged_not_valid(tmp_path):

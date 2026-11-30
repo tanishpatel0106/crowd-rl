@@ -251,7 +251,9 @@ def cmd_build_features(args):
     cfg = _wrds_cfg(args.config)
     cfg = _merge(cfg, {"sample": {"start": cfg["sample"].get("start", f"{cfg['sample']['start_year']}-01-01"),
                                   "end": cfg["sample"].get("end", f"{cfg['sample']['end_year']}-12-31")}})
-    res = build_features(cfg, Path(args.raw), Path(args.out))
+    if args.oi_measure:
+        cfg["oi_measure"] = args.oi_measure
+    res = build_features(cfg, Path(args.raw), Path(args.out), robustness=not args.no_robustness)
     print(json.dumps(res["meta"], indent=1))
 
 
@@ -349,6 +351,10 @@ def main(argv=None):
     s.add_argument("--config", default=wcfg)
     s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
     s.add_argument("--out", default=str(ROOT / "data" / "features"))
+    s.add_argument("--oi-measure", default=None,
+                   help="imbalance column the main run uses (default oi_dollar = all Lee-Ready-signed trades)")
+    s.add_argument("--no-robustness", action="store_true",
+                   help="skip re-running the crowd filter, Gate A and event study on the other imbalance measures")
     s.set_defaults(fn=cmd_build_features)
     s = sub.add_parser("calibrate", help="calibrate the simulator to WRDS panels (writes configs/calibrated.yaml)")
     s.add_argument("--config", default=wcfg)

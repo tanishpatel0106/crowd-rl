@@ -56,3 +56,5 @@ kappa0: {value: 20000, momentum: 30000, reversal: 5000, profitability: 10000, in
 psi: 0.5            # FIP partial-scaling prior (estimated with crowd.fund_flow_pressure.estimate_psi)
 ridge: 0.0          # shrinkage in the 13F anchor regression (raise if factor vectors are collinear)
 gate_a_split: 0.6   # share of the sample used in-sample for Gate A
+oi_measure: oi_dollar                                   # order imbalance for the main run (taq_iid column)
+robustness_measures: [oi_dollar_inst, oi_dollar_wrds]   # re-run filter + Gate A + event study on these

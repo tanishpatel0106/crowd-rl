@@ -134,7 +134,7 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
             "factors": factors, "names": names, "start": start, "end": end}
 
 
-def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dict:
+def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robustness: bool = True) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     log = lambda *a: print(*a, flush=True) if verbose else None
     import time
@@ -158,24 +158,13 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     sigma = ewma_vol(ret).loc[dates]
 
     # ---------------- order imbalance (Intraday Indicators)
-    oi_arr = np.full((len(dates), len(cols)), np.nan)
-    n_iid = [0]
-
-    def _iid_reduce(x):
-        if "permno" not in x.columns:
-            raise KeyError("taq_iid must carry permno (map it in configs/wrds.yaml or link symbols first)")
-        ti = dates.get_indexer(pd.to_datetime(x["date"]))
-        ci = cols.get_indexer(x["permno"])
-        ok = (ti >= 0) & (ci >= 0)
-        oi_arr[ti[ok], ci[ok]] = x["oi_dollar"].to_numpy(np.float64, na_value=np.nan)[ok]   # fill in place
-        n_iid[0] += int(ok.sum())
-        return x.iloc[:0]                                                                  # keep nothing
-
     if not (raw / "taq_iid").exists():
         raise FileNotFoundError("data/raw/taq_iid missing - configure taq_iid in configs/wrds.yaml and extract")
-    _read(raw, "taq_iid", columns=["date", "permno", "oi_dollar"], reduce=_iid_reduce)
-    oi = pd.DataFrame(oi_arr * float(cfg.get("taq_iid", {}).get("dollar_scale", 1e-6)), index=dates, columns=cols)
-    del oi_arr
+    scale = float(cfg.get("taq_iid", {}).get("dollar_scale", 1e-6))
+    primary = cfg.get("oi_measure", "oi_dollar")
+    oi = _load_oi(raw, dates, cols, primary, scale)
+    if oi is None:
+        raise KeyError(f"column {primary} not found in data/raw/taq_iid - re-extract with `crowdrl extract --only taq --force`")
     log(f"order imbalance: {int(oi.notna().values.sum()):,} stock-days with data  [{_lap()}]")
     log("fund flow pressure (CRSP mutual funds) ...")
 
@@ -319,10 +308,112 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
             "t =", round(gate[tr]["out_of_sample"]["q_v"]["t"], 2))
     (out / "gate_a.json").write_text(json.dumps(gate, indent=1, default=str))
     log(f"Gate A done  [{_lap()}]")
+
+    # ---------------- event-time diagnostic (real vs placebo formation dates)
+    from .crowd.event_time import event_time
+
+    formation = {k: f["formation"] for k, f in factors.items()}
+    univ_np = univ_s.fillna(False).to_numpy(bool)
+    V_np = V.to_numpy(np.float64)
+    et = event_time(oi.to_numpy(np.float64), V_np, univ_np, trade, formation, dates)
+    (out / "event_time.json").write_text(json.dumps(_finite({"measure": primary, "factors": et}), indent=1))
+    _log_event_time(log, primary, et)
+
+    # ---------------- robustness: the same crowd filter, Gate A and event study on other imbalance measures
+    robust = {primary: _robust_row(gate, issues, res, et)}
+    for meas in cfg.get("robustness_measures", ["oi_dollar_inst", "oi_dollar_wrds"]) if robustness else []:
+        if meas == primary:
+            continue
+        oi_m = _load_oi(raw, dates, cols, meas, scale)
+        if oi_m is None:
+            log(f"robustness: {meas} not in the extracted Intraday Indicators - skipped")
+            continue
+        log(f"robustness: {meas} ({int(oi_m.notna().values.sum()):,} stock-days) - crowd filter, Gate A, event study ...")
+        qtmp = np.lib.format.open_memmap(out / f"_q_hat_{meas}.npy", mode="w+", dtype=np.float32,
+                                         shape=(len(dates), 5, len(cols)))
+        res_m = run_crowd_filter(trade, held, oi_m, V, omega, kappa0, fip=fip, anchors=anchors, progress=False,
+                                 size=size, universe=univ.reindex(index=dates, columns=cols), qhat_out=qtmp)
+        _, issues_m = _diagnostics(res_m, factors, dates, names_f, kappa0, anchors, anchor_quarters)
+        qh0_m = pd.DataFrame(np.asarray(res_m["q_hat"][:, 0]), index=dates, columns=cols)
+        gate_m = {tr: gate_a_panels(ret_s, oi_m, qh0_m, V, split, controls={"vol": sigma}, rows=univ_s, transform=tr)
+                  for tr in ["linear", "sqrt"]}
+        et_m = event_time(oi_m.to_numpy(np.float64), V_np, univ_np, trade, formation, dates)
+        robust[meas] = _robust_row(gate_m, issues_m, res_m, et_m)
+        del qtmp, res_m, qh0_m
+        (out / f"_q_hat_{meas}.npy").unlink(missing_ok=True)
+        for tr in ["linear", "sqrt"]:
+            g = robust[meas]["gate_a"][tr]
+            log(f"  Gate A ({tr}) on {meas}: t = {_f(g['t'])} ({'passes' if g['passed'] else 'fails'}"
+                f"{'' if robust[meas]['valid'] else ', crowd estimates NOT VALID'})")
+        _log_event_time(log, meas, et_m)
+        del oi_m
+    (out / "robustness.json").write_text(json.dumps(_finite(robust), indent=1))
+    log(f"robustness done  [{_lap()}]")
     meta = {"factors": names_f, "omega": omega.tolist(), "n_days": len(dates), "n_permnos": len(cols),
             "kappa_prior": dict(zip(names_f, kappa0.tolist())), **diag, "valid": not issues, "validity_issues": issues}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     return {"gate_a": gate, "meta": meta}
+
+
+def _load_oi(raw: Path, dates, cols, column: str, scale: float):
+    """(dates x cols) order-imbalance panel from the Intraday Indicators files, filled file by file.
+    Returns None when the column was not extracted."""
+    import pyarrow.parquet as pq
+
+    files = sorted((raw / "taq_iid").rglob("*.parquet"))
+    if not any(column in pq.ParquetFile(f).schema_arrow.names for f in files):
+        return None
+    arr = np.full((len(dates), len(cols)), np.nan)
+
+    def red(x):
+        if "permno" not in x.columns:
+            raise KeyError("taq_iid must carry permno (map it in configs/wrds.yaml or link symbols first)")
+        if column not in x.columns:
+            return x.iloc[:0]
+        ti = dates.get_indexer(pd.to_datetime(x["date"]))
+        ci = cols.get_indexer(x["permno"])
+        ok = (ti >= 0) & (ci >= 0)
+        arr[ti[ok], ci[ok]] = x[column].to_numpy(np.float64, na_value=np.nan)[ok]
+        return x.iloc[:0]
+
+    _read(raw, "taq_iid", columns=["date", "permno", column], reduce=red)
+    return pd.DataFrame(arr * scale, index=dates, columns=cols)
+
+
+def _finite(o):
+    """JSON-safe copy: NaN/inf -> null, numpy scalars -> python."""
+    if isinstance(o, dict):
+        return {str(k): _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    if isinstance(o, (np.bool_, bool)):
+        return bool(o)
+    if isinstance(o, (int, np.integer)):
+        return int(o)
+    if isinstance(o, (float, np.floating)):
+        return float(o) if np.isfinite(o) else None
+    return o
+
+
+def _robust_row(gate: dict, issues: list, res: dict, et: dict) -> dict:
+    g = {tr: {"coef": v["out_of_sample"]["q_v"]["coef"], "se": v["out_of_sample"]["q_v"]["se"],
+              "t": v["out_of_sample"]["q_v"]["t"], "passed": bool(v["gate_A_passed"]) and not issues}
+         for tr, v in gate.items()}
+    return {"valid": not issues, "issues": issues, "gate_a": g,
+            "kappa_last": {k: float(res["kappa_mean"][k].iloc[-1]) for k in res["kappa_mean"].columns},
+            "event_window": {k: {"real": v["real"].get("window"), "placebo": v["placebo"].get("window")} for k, v in et.items()}}
+
+
+def _f(x, spec=".2f"):
+    return "n/a" if x is None or not np.isfinite(x) else format(x, spec)
+
+
+def _log_event_time(log, measure: str, et: dict):
+    for k, v in et.items():
+        r, p = v["real"].get("window"), v["placebo"].get("window")
+        if r and p:
+            log(f"  event study [{measure}] {k}: implied capital days 0-4 after formation = {_f(r['mean'], ',.0f')} "
+                f"(t {_f(r['t'])}, {v['real']['n_events']} events) vs placebo {_f(p['mean'], ',.0f')} (t {_f(p['t'])})")
 
 
 def _diagnostics(res, factors, dates, names_f, kappa0, anchors, anchor_quarters: int = 0, min_formations: int = 8):

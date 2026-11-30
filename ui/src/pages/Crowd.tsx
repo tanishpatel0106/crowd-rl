@@ -1,10 +1,13 @@
 import React from "react";
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import { BentoCard, CardSpotlight, Code, Empty, Pill, Section } from "@/components/aceternity";
-import { BandLine, Bars, Lines } from "@/components/charts";
+import { BandLine, Bars, EventChart, Lines } from "@/components/charts";
 import { fmt, fmtInt, SERIES, usePoll } from "@/lib/api";
 
-const fmtM = (v: number) => (Math.abs(v) >= 1000 ? `$${(v / 1000).toFixed(1)}B` : `$${v.toFixed(0)}M`);
+const fmtM = (v: number) => {
+  const a = Math.abs(v), sgn = v < 0 && a >= 0.5 ? "−" : "";
+  return a >= 1000 ? `${sgn}$${(a / 1000).toFixed(1)}B` : `${sgn}$${a.toFixed(0)}M`;
+};
 
 function GateCard({ name, g }: { name: string; g: any }) {
   const o = g?.out_of_sample?.q_v || {};
@@ -26,6 +29,101 @@ function GateCard({ name, g }: { name: string; g: any }) {
       </table>
       <p className="mt-3 text-xs text-neutral-500">{g?.decision}</p>
     </BentoCard>
+  );
+}
+
+const MEASURES: Record<string, string> = {
+  oi_dollar: "All trades, Lee–Ready signed",
+  oi_dollar_inst: "Institution-size trades (≥ $20k)",
+  oi_dollar_wrds: "All trades, WRDS signing",
+};
+const tStr = (t: any) => (t == null || !isFinite(t) ? "—" : t.toFixed(2));
+const sig = (t: any) => t != null && isFinite(t) && Math.abs(t) >= 1.96;
+
+function TCell({ w }: { w: any }) {
+  if (!w || w.mean == null) return <td className="px-2 py-1.5 text-right text-neutral-600">—</td>;
+  return (
+    <td className={`px-2 py-1.5 text-right ${sig(w.t) ? (w.mean > 0 ? "text-emerald-300" : "text-rose-300") : "text-neutral-400"}`}>
+      {fmtM(w.mean)} <span className="text-[11px] text-neutral-500">(t {tStr(w.t)})</span>
+    </td>
+  );
+}
+
+function Robustness({ rob, factors }: { rob: Record<string, any>; factors: string[] }) {
+  const ms = Object.keys(rob);
+  return (
+    <div className="grid grid-cols-1 gap-4">
+      <BentoCard span="" eyebrow="Same crowd filter and Gate A, three ways of measuring order imbalance" title="Gate A by imbalance measure">
+        <div className="-mx-1 overflow-x-auto px-1">
+          <table className="w-full min-w-[560px] text-sm tabular-nums">
+            <thead><tr className="text-left text-xs text-neutral-500">
+              <th className="py-1 font-medium">Order imbalance</th><th className="font-medium">Crowd estimates</th>
+              <th className="text-right font-medium">Gate A linear (OOS t)</th><th className="text-right font-medium">Gate A sqrt (OOS t)</th></tr></thead>
+            <tbody>{ms.map((m) => {
+              const r = rob[m];
+              return (
+                <tr key={m} className="border-t border-white/[0.05]">
+                  <td className="py-2 pr-3 text-neutral-200">{MEASURES[m] || m}<div className="text-[11px] text-neutral-500">{m}</div></td>
+                  <td><Pill tone={r.valid ? "ok" : "warn"}>{r.valid ? "valid" : "not valid"}</Pill></td>
+                  {["linear", "sqrt"].map((tr) => (
+                    <td key={tr} className="text-right">
+                      <span className="mr-2">{tStr(r.gate_a?.[tr]?.t)}</span>
+                      <Pill tone={r.gate_a?.[tr]?.passed ? "ok" : "bad"}>{r.gate_a?.[tr]?.passed ? "passes" : "fails"}</Pill>
+                    </td>
+                  ))}
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        </div>
+      </BentoCard>
+      <BentoCard span="" eyebrow="Imbalance on days 0–4 after formation, projected on the strategy's trade vector ($M of capital it implies)" title="Event study by imbalance measure: real vs placebo dates">
+        <div className="-mx-1 overflow-x-auto px-1">
+          <table className="w-full min-w-[640px] text-sm tabular-nums">
+            <thead>
+              <tr className="text-left text-xs text-neutral-500"><th className="py-1 font-medium">Strategy</th>
+                {ms.map((m) => <th key={m} colSpan={2} className="px-2 text-center font-medium">{MEASURES[m] || m}</th>)}</tr>
+              <tr className="text-xs text-neutral-500"><th />
+                {ms.map((m) => <React.Fragment key={m}><th className="px-2 text-right font-normal">real</th><th className="px-2 text-right font-normal">placebo</th></React.Fragment>)}</tr>
+            </thead>
+            <tbody>{factors.map((k) => (
+              <tr key={k} className="border-t border-white/[0.05]">
+                <td className="py-1.5 pr-3 text-neutral-200">{k}</td>
+                {ms.map((m) => <React.Fragment key={m}><TCell w={rob[m].event_window?.[k]?.real} /><TCell w={rob[m].event_window?.[k]?.placebo} /></React.Fragment>)}
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+        <p className="mt-3 text-xs text-neutral-500">Coloured cells are significant at 5% (Newey–West across events). A crowd that rebalances with the strategy shows up in the real column and not in the placebo column. Univariate per strategy, so strategies that trade at the same time leak into each other a little. Strategies formed on last week's returns (reversal) load negatively on whatever order flow moved those prices, so a negative reversal reading with a pre-formation trend is a mechanical effect, not a crowd: on synthetic data with zero reversal capital it reads about −1% of the momentum crowd.</p>
+      </BentoCard>
+    </div>
+  );
+}
+
+function EventStudy({ et, factors }: { et: any; factors: string[] }) {
+  return (
+    <Section title="Event study around formation dates" subtitle={`Abnormal order imbalance (${MEASURES[et.measure] || et.measure}), projected on each strategy's own rebalancing trades, by day relative to formation. Placebo: the same trades ${et.factors?.[factors[0]]?.placebo_shift_days ?? 10} trading days later, when the strategy did not rebalance. A rebalancing crowd shows up as a bump in the shaded window at the real dates only.`}>
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {factors.filter((k) => et.factors?.[k]?.real?.n_events).map((k, i) => {
+          const v = et.factors[k];
+          const rows = v.lags.map((s: number, j: number) => {
+            const m = v.real.mean?.[j], se = v.real.se?.[j];
+            return { lag: s, real: m, lo: m != null && se != null ? m - 2 * se : null, hi: m != null && se != null ? m + 2 * se : null,
+                     placebo: v.placebo.mean?.[j] ?? null };
+          });
+          const w = v.real.window, pw = v.placebo.window;
+          return (
+            <BentoCard key={k} span="" title={k} eyebrow={`${fmtInt(v.real.n_events)} formations`}>
+              <EventChart data={rows} color={SERIES[i % SERIES.length]} yFormat={fmtM} window={v.window} />
+              <div className="mt-2 flex flex-wrap gap-2 text-xs">
+                <Pill tone={sig(w?.t) ? (w.mean > 0 ? "ok" : "bad") : "neutral"}>days 0–4: {w ? fmtM(w.mean) : "—"} · t {tStr(w?.t)}</Pill>
+                <Pill tone={sig(pw?.t) ? "warn" : "neutral"}>placebo: {pw ? fmtM(pw.mean) : "—"} · t {tStr(pw?.t)}</Pill>
+              </div>
+            </BentoCard>
+          );
+        })}
+      </div>
+    </Section>
   );
 }
 
@@ -64,6 +162,14 @@ export default function Crowd() {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {Object.entries(f.gate_a || {}).map(([k, g]: any) => <GateCard key={k} name={k} g={g} />)}
       </div>
+
+      {f.event_time && <EventStudy et={f.event_time} factors={factors} />}
+
+      {f.robustness && Object.keys(f.robustness).length > 1 && (
+        <Section title="Robustness across order-imbalance measures" subtitle="Everything above re-run with institution-size trades and with WRDS's own trade signing. A result that only shows up under one measure is fragile.">
+          <Robustness rob={f.robustness} factors={factors} />
+        </Section>
+      )}
 
       <Section title="Filtered capital per strategy" subtitle="Posterior mean of the capital following each canonical factor ($M of gross exposure), with ±2 s.d. bands. Priors come from configs/wrds.yaml.">
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">

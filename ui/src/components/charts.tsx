@@ -1,6 +1,6 @@
 import React from "react";
 import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, ComposedChart, Legend, Line, LineChart, ReferenceLine,
+  Area, AreaChart, Bar, BarChart, CartesianGrid, ComposedChart, Legend, Line, LineChart, ReferenceArea, ReferenceLine,
   ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { SERIES } from "@/lib/api";
@@ -87,6 +87,31 @@ export function Lines({ data, x, series, height = 240, yFormat, yRightFormat, xF
             );
           })}
         </Chart>
+      </ChartFrame>
+    </div>
+  );
+}
+
+/** Event study: real-date mean with a ±2 s.e. band, placebo-date mean dashed, shaded execution window. */
+export function EventChart({ data, color = SERIES[0], height = 220, yFormat, window }:
+  { data: { lag: number; real: number | null; lo: number | null; hi: number | null; placebo: number | null }[];
+    color?: string; height?: number; yFormat?: (v: number) => string; window?: [number, number] }) {
+  const rows = data.map((d) => ({ ...d, __band: d.lo != null && d.hi != null ? [d.lo, d.hi] : null }));
+  return (
+    <div className="min-w-0">
+      <SeriesLegend series={[{ key: "real", name: "real formation dates (±2 s.e.)", color }, { key: "placebo", name: "placebo dates", color: "#94a3b8", dashed: true }]} />
+      <ChartFrame height={height}>
+        <ComposedChart data={rows} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+          {GRID}
+          <XAxis dataKey="lag" type="number" domain={["dataMin", "dataMax"]} {...AXIS} tickFormatter={(v) => (v === 0 ? "t₀" : v > 0 ? `+${v}` : `${v}`)} />
+          <YAxis {...AXIS} width={64} tickFormatter={yFormat} domain={["auto", "auto"]} />
+          <Tooltip content={<ChartTooltip labelFormatter={(v: any) => `day ${v > 0 ? "+" : ""}${v} from formation`} valueFormatter={(v: number) => (yFormat ? yFormat(v) : Number(v).toFixed(1))} />} />
+          {window && <ReferenceArea x1={window[0] - 0.5} x2={window[1] + 0.5} fill="rgba(148,163,184,0.07)" stroke="none" />}
+          <ReferenceLine y={0} stroke="rgba(148,163,184,0.4)" />
+          <Area dataKey="__band" stroke="none" fill={color} fillOpacity={0.16} isAnimationActive={false} name="±2 s.e." />
+          <Line dataKey="placebo" name="placebo" stroke="#94a3b8" strokeWidth={1.5} strokeDasharray="5 4" dot={false} isAnimationActive={false} connectNulls />
+          <Line dataKey="real" name="real" stroke={color} strokeWidth={2} dot={{ r: 2.5, fill: color, strokeWidth: 0 }} isAnimationActive={false} connectNulls />
+        </ComposedChart>
       </ChartFrame>
     </div>
   );

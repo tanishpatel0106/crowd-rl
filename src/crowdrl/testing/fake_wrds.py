@@ -173,12 +173,18 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
         w(h[pd.DatetimeIndex(h["report_dt"]).year == y], "mf", "holdings", f"year={y}")
     del h, port, rep, perm, mval
     # Intraday Indicators (only the canonical fields the pipeline needs); OI in dollars
+    # institutional-size trades: most of the crowd's flow, a third of the rest; WRDS signing: re-signed noise
+    oi_inst = 0.8 * q + 0.33 * (other + trend) + 0.5 * mis
+    oi_wrds = oi + 0.01 * V * rng.standard_normal((T, N))
     iid = pd.DataFrame({"date": np.repeat(dates.values, N), "permno": np.repeat(permnos[None], T, 0).ravel(),
-                        "oi_dollar": (oi * 1e6).ravel(), "dollar_vol": (np.repeat(V[None], T, 0) * 1e6).ravel()})
+                        "oi_dollar": (oi * 1e6).ravel(), "oi_dollar_inst": (oi_inst * 1e6).ravel(),
+                        "oi_dollar_wrds": (oi_wrds * 1e6).ravel(),
+                        "dollar_vol": (np.repeat(V[None], T, 0) * 1e6).ravel()})
+    del oi_inst, oi_wrds
     miss = rng.random(len(iid)) < 0.01      # 1% missing stock-days: must be dropped, not zero-filled
     iid = iid[~miss]
     extra = pd.DataFrame({"date": np.repeat(dates.values, 5), "permno": np.tile(np.arange(99901, 99906), T),
-                          "oi_dollar": 1e5, "dollar_vol": 1e7})            # linked symbols outside the CRSP sample
+                          "oi_dollar": 1e5, "oi_dollar_inst": 5e4, "oi_dollar_wrds": 1e5, "dollar_vol": 1e7})            # linked symbols outside the CRSP sample
     iid = pd.concat([iid, extra], ignore_index=True)
     for y in sorted(set(dates.year)):
         w(iid[pd.DatetimeIndex(iid["date"]).year == y], "taq_iid", f"year={y}")
