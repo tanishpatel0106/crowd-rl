@@ -17,7 +17,7 @@ from .factors.build_portfolios import (FACTOR_SPECS, accounting_panel, book_equi
                                        low_risk_signal, momentum_signal, reversal_signal, universe_mask)
 from .factors.execution_profile import default_profile, estimate_profile
 from .impact.calibrate import ewma_vol, median_dollar_volume
-from .impact.coimpact_test import build_panel, gate_a
+from .impact.coimpact_test import build_panel, gate_a, gate_a_panels
 from .wrds_io.links import cusip_to_permno, gvkey_to_permno
 
 
@@ -68,8 +68,16 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
     ucfg = cfg.get("universe", {})
     crsp = raw / "crsp"
     lo = start - pd.Timedelta(days=500)
-    dsf = _read(crsp, "dsf", columns=["permno", "date", "ret", "prc", "openprc", "vol", "shrout"],
-                reduce=lambda x: x[(x["date"] >= lo) & (x["date"] <= end)])
+    def _dsf_reduce(x):
+        x = x[(x["date"] >= lo) & (x["date"] <= end)]
+        out = {"permno": x["permno"].to_numpy().astype(np.int32), "date": x["date"].to_numpy(),
+               "ret": x["ret"].to_numpy(np.float64, na_value=np.nan)}
+        for c in ("prc", "openprc", "vol", "shrout"):       # float32 halves the raw table; returns stay float64
+            if c in x.columns:
+                out[c] = x[c].to_numpy(np.float32, na_value=np.nan)
+        return pd.DataFrame(out)
+
+    dsf = _read(crsp, "dsf", columns=["permno", "date", "ret", "prc", "openprc", "vol", "shrout"], reduce=_dsf_reduce)
     names = _read(crsp, "dsenames")
     delist = _read(crsp, "dsedelist")
     dsi = _read(crsp, "dsi")
@@ -192,23 +200,20 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
                                  "permno": x["permno"].to_numpy(),
                                  "dollars": (x["market_val"].to_numpy(np.float64) / 1e6).astype(np.float32)})
 
-        log("  reading fund holdings (one year at a time) ...")
-        h = _read(mf, "holdings", columns=["crsp_portno", "report_dt", "date_available", "permno", "market_val"],
-                  reduce=_hold_reduce)
-        if h is not None:
-            # Holdings are per portfolio (crsp_portno); flows/TNA are per share class (crsp_fundno).
-            # Aggregate share-class flows and TNA to the portfolio, so FIP = sum_p dollars_ip / TNA_p * flow_p.
-            pm = pm.assign(begdt=pd.to_datetime(pm["begdt"]),
-                           enddt=pd.to_datetime(pm["enddt"]).fillna(pd.Timestamp("2099-12-31")))
-            fp = fl.merge(pm, left_on="fund", right_on="crsp_fundno")
-            fp = fp[(fp["date"] >= fp["begdt"]) & (fp["date"] <= fp["enddt"])].dropna(subset=["flow", "tna"])
-            fp = fp.groupby(["crsp_portno", "date"], as_index=False)[["flow", "tna"]].sum()
-            fp = fp.rename(columns={"crsp_portno": "fund"})
-            fp = fp[(fp["date"] >= h_lo) & (fp["date"] <= end)]
-            log(f"  {len(h):,} holdings rows, {len(fp):,} portfolio-month flows; computing pressure ...")
-            fip = _fip_daily(h, fp, dates, cols, psi=float(cfg.get("psi", 0.5)))
-            del h
-            log(f"FIP: {fp['fund'].nunique():,} active portfolios; non-zero stock-days "
+        # Holdings are per portfolio (crsp_portno); flows/TNA are per share class (crsp_fundno).
+        # Aggregate share-class flows and TNA to the portfolio, so FIP = sum_p dollars_ip / TNA_p * flow_p.
+        pm = pm.assign(begdt=pd.to_datetime(pm["begdt"]),
+                       enddt=pd.to_datetime(pm["enddt"]).fillna(pd.Timestamp("2099-12-31")))
+        fp = fl.merge(pm, left_on="fund", right_on="crsp_fundno")
+        fp = fp[(fp["date"] >= fp["begdt"]) & (fp["date"] <= fp["enddt"])].dropna(subset=["flow", "tna"])
+        fp = fp.groupby(["crsp_portno", "date"], as_index=False)[["flow", "tna"]].sum()
+        fp = fp.rename(columns={"crsp_portno": "fund"})
+        fp = fp[(fp["date"] >= h_lo) & (fp["date"] <= end)]
+        if (mf / "holdings").exists() and len(fp):
+            log(f"  {len(fp):,} portfolio-month flows; matching holdings one year at a time ...")
+            months, F, n_rows = _fip_by_year(mf / "holdings", fp, cols, _hold_reduce, float(cfg.get("psi", 0.5)), log)
+            fip = _fip_daily(months, F, dates, cols)
+            log(f"FIP: {fp['fund'].nunique():,} active portfolios, {n_rows:,} holdings rows; non-zero stock-days "
                 f"{int((fip != 0).sum()):,}  [{_lap()}]")
 
     # ---------------- 13F anchors
@@ -297,10 +302,9 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     split = dates[int(len(dates) * float(cfg.get("gate_a_split", 0.6)))]
     gate = {}
     univ_s = univ.reindex(index=dates, columns=cols)
+    ret_s = ret_oc.reindex(index=dates, columns=cols)
     for tr in ["linear", "sqrt"]:
-        panel = build_panel(ret_oc.reindex(index=dates, columns=cols), oi, qh0, V, controls={"vol": sigma}, transform=tr,
-                            rows=univ_s)
-        gate[tr] = gate_a(panel, split, control_cols=["vol"])
+        gate[tr] = gate_a_panels(ret_s, oi, qh0, V, split, controls={"vol": sigma}, rows=univ_s, transform=tr)
         gate[tr]["valid"] = not issues
         gate[tr]["validity_issues"] = issues
         if issues:
@@ -308,6 +312,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         log(f"Gate A ({tr}):", gate[tr]["decision"], "| OOS b2 =", round(gate[tr]["out_of_sample"]["q_v"]["coef"], 6),
             "t =", round(gate[tr]["out_of_sample"]["q_v"]["t"], 2))
     (out / "gate_a.json").write_text(json.dumps(gate, indent=1, default=str))
+    log(f"Gate A done  [{_lap()}]")
     meta = {"factors": names_f, "omega": omega.tolist(), "n_days": len(dates), "n_permnos": len(cols),
             "kappa_prior": dict(zip(names_f, kappa0.tolist())), **diag, "valid": not issues, "validity_issues": issues}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
@@ -364,12 +369,61 @@ def _diagnostics(res, factors, dates, names_f, kappa0, anchors, anchor_quarters:
     return diag, issues
 
 
-def _fip_daily(holdings: pd.DataFrame, flows: pd.DataFrame, dates, cols, psi: float) -> np.ndarray:
-    """Daily FIP forecast (T, N) float32: flows of month m are known at its end, so FIP_m is spread evenly over
-    the trading days of month m+1."""
+def _fip_by_year(hold_dir: Path, flows: pd.DataFrame, cols, reduce, psi: float, log=lambda *a: None):
+    """FIP month x stock matrix, streaming holdings so only ~two years are ever in memory.
+
+    The flows of month m use each fund's latest holdings snapshot available by m (as-of), which lies in the
+    same or the previous year's holdings file (report date + filing lag), so year y needs files y-1 and y.
+    Falls back to reading everything when the files are not partitioned by year.
+    """
+    import re
+
     from .crowd.fund_flow_pressure import fip_matrix
 
-    months, F = fip_matrix(holdings, flows, cols, psi=psi)
+    by_year: dict = {}
+    for f in sorted(hold_dir.rglob("*.parquet")):
+        m = re.search(r"year=(\d{4})", str(f))
+        by_year.setdefault(int(m.group(1)) if m else None, []).append(f)
+    cols_ = ["crsp_portno", "report_dt", "date_available", "permno", "market_val"]
+
+    def load(files):
+        parts = [reduce(x) for x in (_rp(f, cols_) for f in files) if len(x)]
+        parts = [x for x in parts if len(x)]
+        if parts:
+            return pd.concat(parts, ignore_index=True)
+        return pd.DataFrame({"fund": np.array([], np.int64), "date_available": np.array([], "datetime64[ns]"),
+                             "permno": np.array([], np.int64), "dollars": np.array([], np.float32)})
+
+    if None in by_year:                                   # unknown layout: everything at once
+        h = load([f for fs in by_year.values() for f in fs])
+        months, F = fip_matrix(h, flows, cols, psi=psi)
+        return months, F, len(h)
+    cache: dict = {}
+    months_l, F_l, n_rows = [], [], 0
+    years = sorted(set(pd.DatetimeIndex(flows["date"]).year))
+    for y in years:
+        for old in [k for k in cache if k < y - 1]:
+            del cache[old]
+        for yy in (y - 1, y):
+            if yy not in cache:
+                cache[yy] = load(by_year.get(yy, []))
+                n_rows += len(cache[yy])
+        h = pd.concat([cache[y - 1], cache[y]], ignore_index=True)
+        fl_y = flows[pd.DatetimeIndex(flows["date"]).year == y]
+        mths, F = fip_matrix(h, fl_y, cols, psi=psi)
+        del h
+        months_l.append(mths)
+        F_l.append(F)
+        log(f"    {y}: {len(fl_y):,} flows")
+    if not months_l:
+        return pd.PeriodIndex([], freq="M"), np.zeros((0, len(cols))), 0
+    months = pd.PeriodIndex.from_ordinals(np.concatenate([m.asi8 for m in months_l]), freq="M")
+    return months, np.vstack(F_l), n_rows
+
+
+def _fip_daily(months, F, dates, cols) -> np.ndarray:
+    """Daily FIP forecast (T, N) float32: flows of month m are known at its end, so FIP_m is spread evenly over
+    the trading days of month m+1."""
     out = np.zeros((len(dates), len(cols)), np.float32)
     if not len(months):
         return out

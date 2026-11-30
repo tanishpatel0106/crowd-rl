@@ -88,3 +88,54 @@ def test_short_sample_is_flagged_not_valid(tmp_path):
     assert not res["meta"]["valid"]
     assert any("value: only" in m for m in res["meta"]["validity_issues"])
     assert res["gate_a"]["sqrt"]["decision"].startswith("NOT VALID")
+
+
+def test_fund_flow_pressure_by_year_matches_all_at_once(tmp_path):
+    """Streaming holdings one year at a time gives exactly the all-at-once result."""
+    import numpy as np
+
+    from crowdrl.crowd.fund_flow_pressure import fip_matrix, fund_flows
+    from crowdrl.pipeline_real import _fip_by_year, _rp
+
+    make_fake_wrds(tmp_path / "raw", n_stocks=80, n_funds=40, holdings_per_fund=25)
+    mf = tmp_path / "raw" / "mf"
+    fl = fund_flows(_rp(mf / "tna.parquet").rename(columns={"crsp_fundno": "fund", "caldt": "date", "mtna": "tna",
+                                                            "mret": "ret"}))
+    fl = fl.assign(fund=fl["fund"] + 1000).dropna(subset=["flow"])          # one share class per portfolio here
+    cols = pd.Index(range(10001, 10081))
+
+    def red(x):
+        x = x[x["permno"].isin(set(cols))]
+        return pd.DataFrame({"fund": x["crsp_portno"].to_numpy(), "date_available": x["date_available"].to_numpy(),
+                             "permno": x["permno"].to_numpy(), "dollars": (x["market_val"] / 1e6).astype("float32")})
+
+    months, F, n = _fip_by_year(mf / "holdings", fl, cols, red, psi=0.5)
+    allh = pd.concat([red(_rp(f)) for f in sorted((mf / "holdings").rglob("*.parquet"))], ignore_index=True)
+    m2, F2 = fip_matrix(allh, fl, cols, psi=0.5)
+    assert n == len(allh) and np.abs(F).sum() > 0
+    np.testing.assert_allclose(F, F2[m2.get_indexer(months)], rtol=1e-5)
+
+
+def test_streaming_gate_a_matches_table_version():
+    import numpy as np
+
+    from crowdrl.impact.coimpact_test import build_panel, gate_a, gate_a_panels
+
+    rng = np.random.default_rng(0)
+    idx, cols = pd.bdate_range("2020-01-01", periods=300), pd.Index(range(200))
+    mk = lambda a: pd.DataFrame(a, index=idx, columns=cols)
+    V = mk(rng.lognormal(3, 1, (300, 200)))
+    q = mk(rng.normal(0, 1, (300, 200)) * V.values * 0.02)
+    oi = mk(q.values + rng.normal(0, 1, (300, 200)) * V.values * 0.05)
+    r = mk(0.01 * np.sign(oi.values / V.values) * np.sqrt(np.abs(oi.values / V.values)) + 0.02 * rng.normal(size=(300, 200)))
+    r.iloc[5, 3] = np.nan
+    vol = mk(rng.uniform(0.01, 0.03, (300, 200)))
+    rows = mk(rng.random((300, 200)) < 0.9)
+    for tr in ["linear", "sqrt"]:
+        a = gate_a(build_panel(r, oi, q, V, controls={"vol": vol}, transform=tr, rows=rows), idx[180], ["vol"])
+        b = gate_a_panels(r, oi, q, V, idx[180], controls={"vol": vol}, rows=rows, transform=tr, block=37)
+        assert a["n_in"] == b["n_in"] and a["n_oos"] == b["n_oos"]
+        for part in ["in_sample", "out_of_sample"]:
+            for nm in a[part]:
+                np.testing.assert_allclose([a[part][nm]["coef"], a[part][nm]["se"]],
+                                           [b[part][nm]["coef"], b[part][nm]["se"]], rtol=1e-6, atol=1e-12)

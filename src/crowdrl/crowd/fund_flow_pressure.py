@@ -22,7 +22,7 @@ def fund_flows(tna: pd.DataFrame) -> pd.DataFrame:
 
 
 def fip_matrix(holdings: pd.DataFrame, flows: pd.DataFrame, cols, psi: float = 1.0,
-               extreme_only: float | None = None, chunk_rows: int = 20_000_000, progress=None):
+               extreme_only: float | None = None, chunk_rows: int = 5_000_000, progress=None):
     """Flow-induced pressure per (flow month, stock) as a dense matrix - scales to the full CRSP MF sample.
 
     holdings: [fund, date_available, permno, dollars];  flows: [fund, date, tna, flow];  cols: stock order.
@@ -37,22 +37,26 @@ def fip_matrix(holdings: pd.DataFrame, flows: pd.DataFrame, cols, psi: float = 1
     fl["rel"] = fl["flow"] / fl["tna"]
     if extreme_only is not None:
         fl = fl[fl["rel"].abs() >= extreme_only]
-    fl["date"] = pd.to_datetime(fl["date"])
+    fl["date"] = pd.to_datetime(fl["date"]).astype("datetime64[ns]")
     months = pd.PeriodIndex(sorted(fl["date"].dt.to_period("M").unique()), freq="M")
     F = np.zeros((len(months), len(cols)))
     if fl.empty or holdings.empty:
         return months, F
-    h = holdings[["fund", "date_available", "permno", "dollars"]].copy()
-    h["date_available"] = pd.to_datetime(h["date_available"])
-    h["ci"] = cols.get_indexer(h["permno"])
-    h = h[h["ci"] >= 0].sort_values(["fund", "date_available"], kind="mergesort").reset_index(drop=True)
+    ci_all = cols.get_indexer(holdings["permno"]).astype(np.int32)
+    keep = ci_all >= 0
+    h = pd.DataFrame({"fund": holdings["fund"].to_numpy()[keep],
+                      "date_available": pd.to_datetime(holdings["date_available"].to_numpy()[keep]).astype("datetime64[ns]"),
+                      "dollars": holdings["dollars"].to_numpy(np.float32)[keep], "ci": ci_all[keep]})
+    del ci_all, keep
+    h = h.sort_values(["fund", "date_available"], kind="mergesort").reset_index(drop=True)
     if h.empty:
         return months, F
     fv, dv = h["fund"].to_numpy(), h["date_available"].to_numpy()
     brk = (fv[1:] != fv[:-1]) | (dv[1:] != dv[:-1])
     starts = np.r_[0, np.flatnonzero(brk) + 1]
     ends = np.r_[starts[1:], len(h)]
-    snaps = pd.DataFrame({"fund": fv[starts], "date_available": dv[starts], "sid": np.arange(len(starts))})
+    snaps = pd.DataFrame({"fund": fv[starts].astype(np.int64), "date_available": dv[starts], "sid": np.arange(len(starts))})
+    fl["fund"] = fl["fund"].astype(np.int64)
     m = pd.merge_asof(fl.sort_values("date"), snaps.sort_values("date_available"), left_on="date",
                       right_on="date_available", by="fund", direction="backward").dropna(subset=["sid"])
     if m.empty:

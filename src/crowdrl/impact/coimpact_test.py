@@ -79,3 +79,74 @@ def gate_a(panel: pd.DataFrame, split_date, control_cols=None, t_crit: float = 1
     return {"in_sample": res_in, "out_of_sample": res_oos, "gate_A_passed": passed,
             "decision": "continue" if passed else "STOP: crowd not forecastable enough - report negative result",
             "n_in": int(len(ins)), "n_oos": int(len(oos))}
+
+
+def gate_a_panels(ret: pd.DataFrame, oi: pd.DataFrame, qhat: pd.DataFrame, V: pd.DataFrame, split_date,
+                  controls: dict[str, pd.DataFrame] | None = None, rows: pd.DataFrame | None = None,
+                  transform: str = "linear", t_crit: float = 1.96, block: int = 250) -> dict:
+    """Gate A straight from (date x stock) panels, in blocks of days: the same OLS and date-clustered standard
+    errors as build_panel + gate_a, without materialising the stock-day table (full-sample memory).
+
+    Pass 1 accumulates X'X and X'y; pass 2 accumulates, per date, the score sum X_g'(y_g - X_g b) for the
+    cluster-robust 'meat'.  Results match gate_a(build_panel(...)) to floating-point precision.
+    """
+    f = (lambda z: np.sign(z) * np.sqrt(np.abs(z))) if transform == "sqrt" else (lambda z: z)
+    idx, cols = ret.index, ret.columns
+    ctl = list((controls or {}).items())
+    names = ["const", "oi_v", "q_v", "inter"] + [k for k, _ in ctl]
+    k = len(names)
+    split_date = pd.Timestamp(split_date)
+    al = lambda df, sl: df.reindex(columns=cols).iloc[sl].to_numpy(dtype=np.float64)
+    rows_al = rows.reindex(index=idx, columns=cols).fillna(False) if rows is not None else None
+
+    def blocks():
+        for b0 in range(0, len(idx), block):
+            sl = slice(b0, min(b0 + block, len(idx)))
+            Vv = al(V.reindex(index=idx), sl)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                y = al(ret, sl)
+                o = f(al(oi.reindex(index=idx), sl) / Vv)
+                q = f(al(qhat.reindex(index=idx), sl) / Vv)
+            cs = [al(c.reindex(index=idx), sl) for _, c in ctl]
+            ok = np.isfinite(y) & np.isfinite(o) & np.isfinite(q)
+            for c in cs:
+                ok &= np.isfinite(c)
+            if rows_al is not None:
+                ok &= rows_al.iloc[sl].to_numpy(dtype=bool)
+            for j in range(y.shape[0]):
+                m = ok[j]
+                if not m.any():
+                    continue
+                X = np.column_stack([np.ones(m.sum()), o[j, m], q[j, m], o[j, m] * q[j, m]] + [c[j, m] for c in cs])
+                yield idx[sl.start + j], X, y[j, m]
+
+    def fit(in_sample: bool):
+        sel = (lambda d: d < split_date) if in_sample else (lambda d: d >= split_date)
+        XtX, Xty, n, G = np.zeros((k, k)), np.zeros(k), 0, 0
+        for d, X, y in blocks():
+            if sel(d):
+                XtX += X.T @ X
+                Xty += X.T @ y
+                n += len(y)
+                G += 1
+        if n <= k:
+            return {nm: {"coef": np.nan, "se": np.nan, "t": np.nan} for nm in names}, n
+        beta = np.linalg.lstsq(XtX, Xty, rcond=None)[0]
+        meat = np.zeros((k, k))
+        for d, X, y in blocks():
+            if sel(d):
+                s = X.T @ (y - X @ beta)
+                meat += np.outer(s, s)
+        inv = np.linalg.pinv(XtX)
+        adj = G / max(G - 1, 1) * (n - 1) / max(n - k, 1)
+        se = np.sqrt(np.maximum(np.diag(adj * inv @ meat @ inv), 0))
+        return {nm: {"coef": float(b), "se": float(s), "t": float(b / s) if s > 0 else np.nan}
+                for nm, b, s in zip(names, beta, se)}, n
+
+    res_in, n_in = fit(True)
+    res_oos, n_oos = fit(False)
+    b2 = res_oos["q_v"]
+    passed = bool(np.isfinite(b2["t"]) and b2["coef"] > 0 and b2["t"] > t_crit)
+    return {"in_sample": res_in, "out_of_sample": res_oos, "gate_A_passed": passed,
+            "decision": "continue" if passed else "STOP: crowd not forecastable enough - report negative result",
+            "n_in": int(n_in), "n_oos": int(n_oos)}
