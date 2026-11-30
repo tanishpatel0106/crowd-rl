@@ -79,7 +79,7 @@ export default function Capacity() {
               </tbody>
             </table>
           </div>
-          {dec && (
+          {dec && dec.P2_share_of_P3_gain != null && (
             <div className="mt-4 flex flex-wrap items-center gap-2 text-sm text-neutral-400">
               <Pill tone={dec.rl_needed ? "ok" : "warn"}>{dec.rl_needed ? "RL needed" : "RL not needed"}</Pill>
               P2 captures {(dec.P2_share_of_P3_gain * 100).toFixed(0)}% of P3&rsquo;s log-capacity gain over P1 (threshold 90%).

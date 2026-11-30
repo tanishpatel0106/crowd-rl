@@ -110,8 +110,12 @@ def decision_rules(results: dict) -> dict:
     gmax = max(results["aum_grid"])
     for Y, r in results["by_Y"].items():
         cap = r["capacity"]
-        d = {"capacity": {k: (v if np.isfinite(v) else f">{gmax:.0f}") for k, v in cap.items()}}
-        if "P3" in cap:
+        d = {"capacity": {k: (None if np.isnan(v) else v if np.isfinite(v) else f">{gmax:.0f}") for k, v in cap.items()}}
+        if any(np.isnan(cap.get(k, 0.0)) for k in ("P1", "P2", "P3") if k in cap):
+            d["P2_share_of_P3_gain"] = None
+            d["rl_needed"] = None
+            d["note"] = "capacity undefined for P1/P2/P3: net IR is not positive at the smallest AUM"
+        elif "P3" in cap:
             g3 = _log_gain(cap["P3"], cap["P1"], gmax)
             g2 = _log_gain(cap["P2"], cap["P1"], gmax)
             share = g2 / g3 if g3 > 1e-9 else float("inf")

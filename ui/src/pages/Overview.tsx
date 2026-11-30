@@ -66,9 +66,9 @@ export default function Overview({ go }: { go: (p: any) => void }) {
                 <div key={y} className="rounded-xl border border-white/[0.06] bg-black/20 p-3">
                   <div className="text-xs text-neutral-500">Y = {y}</div>
                   <div className="mt-1 font-display text-2xl font-semibold tabular-nums">
-                    <NumberTicker value={d.P2_share_of_P3_gain * 100} format={(v) => `${v.toFixed(0)}%`} />
+                    {d.P2_share_of_P3_gain == null ? "—" : <NumberTicker value={d.P2_share_of_P3_gain * 100} format={(v) => `${v.toFixed(0)}%`} />}
                   </div>
-                  <div className="mt-2"><Pill tone={d.rl_needed ? "ok" : "warn"}>{d.rl_needed ? "RL needed" : "RL not needed"}</Pill></div>
+                  <div className="mt-2"><Pill tone={d.rl_needed == null ? "neutral" : d.rl_needed ? "ok" : "warn"}>{d.rl_needed == null ? "undefined" : d.rl_needed ? "RL needed" : "RL not needed"}</Pill></div>
                 </div>
               ))}
             </div>

@@ -54,6 +54,9 @@ crowdrl extract                               # -> data/raw/** parquet (CRSP, Co
 crowdrl extract --only taq --years 2010 2011  # a subset; --force re-downloads files already done
 crowdrl extract --workers 6                   # files pulled at the same time (default 4; WRDS caps connections per user)
 crowdrl build-features                        # factors, trade vectors, IMM crowd filter, forecasts, Gate A
+crowdrl calibrate --train-end 2015-12-31      # simulator calibrated to WRDS (data up to train-end only)
+crowdrl train --config configs/calibrated.yaml   # RL trained in the calibrated simulator
+crowdrl replay                                # P0-P6 on history after train-end, impact overlay -> capacity
 ```
 
 Extraction is cached and resumable. Files already in `data/raw` are skipped. A file is pulled again

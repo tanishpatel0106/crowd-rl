@@ -37,18 +37,9 @@ def _read(root: Path, name: str) -> pd.DataFrame | None:
     return pd.concat(frames, ignore_index=True) if frames else None
 
 
-def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dict:
-    out.mkdir(parents=True, exist_ok=True)
-    log = lambda *a: print(*a, flush=True) if verbose else None
-    import time
-
-    _t = [time.time()]
-
-    def _lap():
-        dt = time.time() - _t[0]
-        _t[0] = time.time()
-        return f"{dt:.0f}s"
-
+def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> dict:
+    """CRSP/Compustat panels, investable universe, signals and canonical factor portfolios (shared by
+    build-features, calibrate and replay so all three use identical data and signals)."""
     log("loading CRSP ...")
     start, end = pd.Timestamp(cfg["sample"]["start"]), pd.Timestamp(cfg["sample"]["end"])
     ucfg = cfg.get("universe", {})
@@ -68,7 +59,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     else:
         ret_oc = ret
     univ = universe_mask(me, prc, ucfg.get("top_n", 3000), ucfg.get("min_price", 5.0), ucfg.get("min_age_days", 252))
-    log(f"panels: {ret.shape[0]} days x {ret.shape[1]} permnos; mean universe size {univ.sum(1).mean():.0f}  [{_lap()}]")
+    log(f"panels: {ret.shape[0]} days x {ret.shape[1]} permnos; mean universe size {univ.sum(1).mean():.0f}  [{lap()}]")
 
     # ---------------- signals (known after close t -> used from t+1)
     sig = {"momentum": momentum_signal(ret), "reversal": reversal_signal(ret)}
@@ -90,7 +81,27 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
             continue
         spec = FACTOR_SPECS[k]
         factors[k] = build_factor(sig[k].shift(1), ret, univ, spec["formation"], spec["sign"])
-        log(f"factor {k}: {int(factors[k]['formation'].sum())} formation dates  [{_lap()}]")
+        log(f"factor {k}: {int(factors[k]['formation'].sum())} formation dates  [{lap()}]")
+
+    return {"ret": ret, "prc": prc, "me": me, "dvol": dvol, "ret_oc": ret_oc, "univ": univ, "sig": sig,
+            "factors": factors, "names": names, "start": start, "end": end}
+
+
+def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    log = lambda *a: print(*a, flush=True) if verbose else None
+    import time
+
+    _t = [time.time()]
+
+    def _lap():
+        dt = time.time() - _t[0]
+        _t[0] = time.time()
+        return f"{dt:.0f}s"
+
+    M = market_panels(cfg, raw, log, _lap)
+    ret, prc, me, dvol, ret_oc, univ = M["ret"], M["prc"], M["me"], M["dvol"], M["ret_oc"], M["univ"]
+    sig, factors, names, start, end = M["sig"], M["factors"], M["names"], M["start"], M["end"]
 
     # restrict to sample
     keep = (ret.index >= start) & (ret.index <= end)

@@ -40,7 +40,7 @@ export default function Replay() {
         ) : <Empty title="Not calibrated yet">Run <Code>crowdrl calibrate</Code> after <Code>crowdrl build-features</Code>.</Empty>}
       </Section>
 
-      <Section title="Historical replay" subtitle="Policies traded through real 2003–2025 prices with only their incremental impact overlaid on the crowd's (already in prices). Capacity curves on history."
+      <Section title="Historical replay" subtitle={`Policies traded through historical prices${rep?.start_dates?.length ? ` from ${rep.start_dates[0]}` : ""}, with only their own incremental impact overlaid on the crowd's (which is already in prices). Capacity curves on history.`}
         right={Ys.length ? <AnimatedTabs tabs={Ys.map((v) => ({ id: v, label: `Y = ${v}` }))} value={y} onChange={setY} layoutId="rytab" size="sm" /> : null}>
         {rep ? (
           <div className="space-y-4">
@@ -49,9 +49,16 @@ export default function Replay() {
                 series={pols.map((p) => ({ key: p, name: `${p} ${POLICY[p]?.name}`, color: POLICY[p]?.color }))} />
             </CardSpotlight>
             <div className="flex flex-wrap gap-2 text-sm">
-              {pols.map((p) => <Pill key={p}>{p} capacity {r?.capacity?.[p] == null ? "> grid" : fmtAum(r.capacity[p])}</Pill>)}
+              {pols.map((p) => <Pill key={p}>{p} capacity {r?.capacity?.[p] == null ? "undefined" : fmtAum(r.capacity[p])}</Pill>)}
             </div>
-            <p className="text-xs text-neutral-500">{rep.windows} replay windows · {rep.note}</p>
+            {rep.decision?.[y] && (
+              <div className="flex flex-wrap items-center gap-2 text-sm text-neutral-400">
+                <Pill tone={rep.decision[y].rl_needed == null ? "neutral" : rep.decision[y].rl_needed ? "ok" : "warn"}>
+                  {rep.decision[y].rl_needed == null ? "kill criterion undefined" : rep.decision[y].rl_needed ? "RL needed" : "RL not needed"}</Pill>
+                {rep.decision[y].note || (rep.decision[y].P2_share_of_P3_gain != null && `P2 captures ${(rep.decision[y].P2_share_of_P3_gain * 100).toFixed(0)}% of P3's capacity gain over P1 on history.`)}
+              </div>
+            )}
+            <p className="text-xs text-neutral-500">{rep.windows} replay windows of 63 days · {rep.stocks} stocks · {rep.note}</p>
           </div>
         ) : <Empty title="No replay results yet">Run <Code>crowdrl replay</Code> after calibrating.</Empty>}
       </Section>

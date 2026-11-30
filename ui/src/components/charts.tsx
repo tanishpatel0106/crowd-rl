@@ -68,7 +68,7 @@ export function Lines({ data, x, series, height = 240, yFormat, yRightFormat, xF
     <div className="min-w-0">
       <SeriesLegend series={colored} />
       <ChartFrame height={height}>
-        <Chart data={data} margin={{ top: 8, right: hasRight ? 4 : 12, left: 0, bottom: 0 }}>
+        <Chart data={data} margin={{ top: 8, right: hasRight ? 4 : logX ? 28 : 12, left: 0, bottom: 0 }}>
           {GRID}
           <XAxis dataKey={x} {...AXIS} scale={logX ? "log" : "auto"} domain={logX ? ["dataMin", "dataMax"] : ["dataMin", "dataMax"]}
             type={logX || typeof data?.[0]?.[x] === "number" ? "number" : "category"} tickFormatter={xf} minTickGap={32} />

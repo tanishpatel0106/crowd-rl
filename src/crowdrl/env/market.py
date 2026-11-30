@@ -36,6 +36,7 @@ class UniverseConfig:
     adv_median: float = 300.0       # $M daily dollar volume
     adv_disp: float = 0.7
     seed: int = 7
+    calibration_file: str = ""      # results/calibration_universe.npz from `crowdrl calibrate` (overrides the above)
 
 
 @dataclass
@@ -85,6 +86,15 @@ class Universe:
 
 
 def make_universe(cfg: UniverseConfig) -> Universe:
+    if cfg.calibration_file:
+        z = np.load(cfg.calibration_file, allow_pickle=False)
+        Sigma = np.asarray(z["Sigma"], float)
+        Sigma = 0.5 * (Sigma + Sigma.T) + 1e-10 * np.eye(len(Sigma))
+        labels = z["sectors"].astype(str)
+        groups = sorted(set(labels))
+        sectors = np.stack([(labels == g).astype(float) for g in groups], 1)
+        return Universe(sigma=np.sqrt(np.diag(Sigma)), V=np.asarray(z["V"], float), spread=np.asarray(z["spread"], float),
+                        Sigma=Sigma, L=np.linalg.cholesky(Sigma), sectors=sectors)
     rng = np.random.default_rng(cfg.seed)
     N, G = cfg.N, cfg.n_sectors
     sigma = rng.uniform(cfg.vol_low, cfg.vol_high, N)

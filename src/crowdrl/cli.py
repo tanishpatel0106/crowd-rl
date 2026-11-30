@@ -12,6 +12,8 @@ WRDS (needs WRDS_USERNAME / WRDS_PASSWORD and direct network access to WRDS):
   wrds-describe     List the columns of a WRDS table
   extract           Pull CRSP, Compustat, CCM, 13F, mutual funds, Intraday Indicators -> data/raw
   build-features    Factors, trade vectors, crowd filter, crowd forecasts, Gate A -> data/features
+  calibrate         Calibrate the simulator to WRDS panels -> configs/calibrated.yaml, results/calibration.json
+  replay            Historical replay of P0-P6 with the impact overlay -> results/replay_evaluation.json
   demo-real         Run build-features on a synthetic fake-WRDS dataset (no WRDS needed)
 """
 from __future__ import annotations
@@ -170,6 +172,32 @@ def cmd_explain(args):
     print(json.dumps(res, indent=1, default=str)[:4000])
 
 
+def _wrds_sample(cfg):
+    return _merge(cfg, {"sample": {"start": cfg["sample"].get("start", f"{cfg['sample']['start_year']}-01-01"),
+                                   "end": cfg["sample"].get("end", f"{cfg['sample']['end_year']}-12-31")}})
+
+
+def cmd_calibrate(args):
+    from .calibrate import calibrate
+
+    wcfg = _wrds_sample(_wrds_cfg(args.config))
+    tcfg = _load_yaml(args.train_config)
+    band = Path(args.train_config).parent / "impact_band.yaml"
+    if band.exists():
+        tcfg = _merge(tcfg, {"env": _load_yaml(band).get("env", {})})
+    calibrate(wcfg, tcfg, Path(args.raw), Path(args.features), Path(args.out), Path(args.config_out),
+              n_stocks=args.stocks, signals=tuple(args.signals), train_end=args.train_end)
+    print(f"Next: crowdrl train --config {args.config_out}   then   crowdrl replay")
+
+
+def cmd_replay(args):
+    from .replay import run_replay
+
+    res = run_replay(_wrds_sample(_wrds_cfg(args.config)), Path(args.raw), Path(args.features), Path(args.out),
+                     Path(args.checkpoints), test_start=args.test_start, aum_grid=args.aum or None, Y_band=args.Y or None)
+    print(json.dumps(res["decision"], indent=1, default=str))
+
+
 def cmd_ui(args):
     from .ui.server import serve
 
@@ -316,6 +344,27 @@ def main(argv=None):
     s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
     s.add_argument("--out", default=str(ROOT / "data" / "features"))
     s.set_defaults(fn=cmd_build_features)
+    s = sub.add_parser("calibrate", help="calibrate the simulator to WRDS panels (writes configs/calibrated.yaml)")
+    s.add_argument("--config", default=wcfg)
+    s.add_argument("--train-config", default=str(ROOT / "configs" / "train.yaml"))
+    s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
+    s.add_argument("--features", default=str(ROOT / "data" / "features"))
+    s.add_argument("--out", default=str(ROOT / "results"))
+    s.add_argument("--config-out", default=str(ROOT / "configs" / "calibrated.yaml"))
+    s.add_argument("--stocks", type=int, default=60, help="largest stocks that stay in the universe throughout")
+    s.add_argument("--signals", nargs="+", default=["value", "momentum", "reversal"])
+    s.add_argument("--train-end", help="use data up to this date only (replay tests after it)")
+    s.set_defaults(fn=cmd_calibrate)
+    s = sub.add_parser("replay", help="historical replay of P0-P6 with the impact overlay; capacity on history")
+    s.add_argument("--config", default=wcfg)
+    s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
+    s.add_argument("--features", default=str(ROOT / "data" / "features"))
+    s.add_argument("--out", default=str(ROOT / "results"))
+    s.add_argument("--checkpoints", default=str(ROOT / "checkpoints"))
+    s.add_argument("--test-start", help="first replay date (default: day after the calibration window)")
+    s.add_argument("--Y", nargs="*", type=float)
+    s.add_argument("--aum", nargs="*", type=float)
+    s.set_defaults(fn=cmd_replay)
     s = sub.add_parser("demo-real")
     s.add_argument("--out", default=str(ROOT / "data" / "interim"))
     s.add_argument("--stocks", type=int, default=120)

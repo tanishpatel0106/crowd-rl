@@ -19,6 +19,8 @@ def capacity_from_curve(aums, irs, frac: float = 0.5) -> float:
     aums, irs = np.asarray(aums, float), np.asarray(irs, float)
     o = np.argsort(aums)
     aums, irs = aums[o], irs[o]
+    if not np.isfinite(irs[0]) or irs[0] <= 0:
+        return float("nan")          # no positive net IR to halve: capacity undefined
     thr = frac * irs[0]
     for i in range(1, len(aums)):
         if irs[i] <= thr:
@@ -42,6 +44,11 @@ def bootstrap_capacity(pnl_by_aum: dict, n_boot: int = 500, seed: int = 0, block
         irs = [net_ir(pnl_by_aum[a][ei], a) for a in aums]
         caps.append(capacity_from_curve(aums, irs))
     caps = np.array(caps)
-    fin = caps[np.isfinite(caps)]
-    return {"median": float(np.median(caps)), "p10": float(np.quantile(caps, .1)), "p90": float(np.quantile(caps, .9)),
-            "share_beyond_grid": float(1 - len(fin) / len(caps))}
+    defined = caps[~np.isnan(caps)]
+    if not len(defined):
+        return {"median": float("nan"), "p10": float("nan"), "p90": float("nan"), "share_beyond_grid": 0.0,
+                "share_undefined": 1.0}
+    fin = defined[np.isfinite(defined)]
+    return {"median": float(np.median(defined)), "p10": float(np.quantile(defined, .1)),
+            "p90": float(np.quantile(defined, .9)), "share_beyond_grid": float(1 - len(fin) / len(defined)),
+            "share_undefined": float(1 - len(defined) / len(caps))}
