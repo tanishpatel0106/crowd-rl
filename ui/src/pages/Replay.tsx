@@ -1,3 +1,4 @@
+import { AssumedCrowdBanner } from "@/components/AssumedCrowd";
 import React, { useState } from "react";
 import { AnimatedTabs, BentoCard, CardSpotlight, Code, Empty, Pill, Section } from "@/components/aceternity";
 import { Bars, Lines } from "@/components/charts";
@@ -16,6 +17,7 @@ export default function Replay() {
 
   return (
     <div className="space-y-10 pt-8">
+      <AssumedCrowdBanner />
       <Section title="Calibration from WRDS" subtitle={<>Simulator parameters estimated from your panels with <Code>crowdrl calibrate</Code>: volatility, liquidity, spreads, risk model, signal persistence and strength, and crowd dynamics.</>}>
         {cal ? (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">

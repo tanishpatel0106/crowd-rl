@@ -56,6 +56,7 @@ class MarketConfig:
     unwind_speed: float = 0.08
     p_exit: float = 0.15
     noise_flow: float = 0.03                  # other investors' OI sd as fraction of ADV
+    crowd_assumed: bool = False               # crowd capital is a stated scenario (Gate A failed), not measured
     anchor_every: int = 63                    # 13F quarterly anchor
     anchor_lag: int = 45
     anchor_noise: float = 0.05

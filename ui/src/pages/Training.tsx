@@ -1,3 +1,4 @@
+import { AssumedCrowdBanner } from "@/components/AssumedCrowd";
 import React, { useEffect, useMemo, useState } from "react";
 import { AnimatedTabs, BentoCard, CardSpotlight, Code, Empty, Pill, ProgressBar, Section } from "@/components/aceternity";
 import { BandLine, Lines } from "@/components/charts";
@@ -83,7 +84,9 @@ export default function Training() {
   if (runs && !runs.length) return <div className="space-y-8 pt-10"><Empty title="No training runs yet">Start one with <Code>crowdrl train --policies P3</Code>; it appears here live.</Empty><MDPCard /></div>;
 
   return (
-    <div className="grid grid-cols-1 gap-6 pt-8 lg:grid-cols-[300px_minmax(0,1fr)]">
+    <div className="space-y-6 pt-8">
+    <AssumedCrowdBanner />
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-[300px_minmax(0,1fr)]">
       <aside className="space-y-2 lg:sticky lg:top-20 lg:self-start">
         <div className="mb-2 text-xs uppercase tracking-[0.14em] text-neutral-500">Runs</div>
         <div className="max-h-[75vh] space-y-2 overflow-y-auto pr-1">
@@ -159,6 +162,7 @@ export default function Training() {
         {!metrics.length && det && <Empty title="No metrics yet">This run has not logged an iteration yet.</Empty>}
         <MDPCard />
       </div>
+    </div>
     </div>
   );
 }

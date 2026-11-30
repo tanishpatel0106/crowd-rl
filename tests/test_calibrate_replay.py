@@ -42,3 +42,25 @@ def test_calibrate_then_replay(tmp_path):
 def test_capacity_undefined_without_positive_ir():
     assert np.isnan(capacity_from_curve([100, 1000], [-0.2, -0.5]))
     assert capacity_from_curve([100, 1000, 10000], [2.0, 1.5, 0.5]) > 1000
+
+
+def test_assumed_crowd_scenario_is_scaled_and_labelled(tmp_path):
+    """--crowd assumed: crowd capital = prior x the strategy's gross-weight share in the simulated stocks, labelled
+    as a scenario in calibration.json and in the simulator config (which still builds)."""
+    raw, feat, res = tmp_path / "raw", tmp_path / "features", tmp_path / "results"
+    make_fake_wrds(raw, n_stocks=60)
+    build_features(WRDS, raw, feat, verbose=False, robustness=False)
+    train_cfg = {"env": {"aum_grid": [100.0, 1000.0], "Y_band": [1.0], "beta_band": [0.5]}, "train": {"iters": 2}}
+    cal = calibrate(WRDS, train_cfg, raw, feat, res, tmp_path / "calibrated.yaml", n_stocks=20,
+                    train_end="2012-06-30", verbose=False, crowd_source="assumed")
+    c = cal["crowd"]
+    assert c["assumed"] and c["source"].startswith("ASSUMED")
+    for k in ["momentum", "reversal", "value"]:
+        assert 0 < c["universe_share"][k] <= 1
+        assert abs(c["kappa0"][k] - max(WRDS["kappa0"][k] * c["universe_share"][k], 1.0)) < 1e-6
+    text = (tmp_path / "calibrated.yaml").read_text()
+    assert "ASSUMED" in text
+    cfg = yaml.safe_load(text)
+    assert cfg["market"]["crowd_assumed"] is True
+    env = build_world(cfg)
+    assert env.mcfg.crowd_assumed

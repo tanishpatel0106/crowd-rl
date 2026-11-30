@@ -77,7 +77,8 @@ def sector_labels(names: pd.DataFrame, permnos, when) -> np.ndarray:
 
 def calibrate(wrds_cfg: dict, train_cfg: dict, raw: Path, features: Path, out_dir: Path, config_out: Path,
               n_stocks: int = 60, signals=("value", "momentum", "reversal"), train_end=None,
-              n_risk_factors: int = 5, verbose: bool = True) -> dict:
+              n_risk_factors: int = 5, verbose: bool = True, crowd_source: str = "filtered",
+              crowd_scale: float = 1.0) -> dict:
     from .pipeline_real import _read, market_panels
 
     log = (lambda *a: print(*a, flush=True)) if verbose else (lambda *a: None)
@@ -133,9 +134,32 @@ def calibrate(wrds_cfg: dict, train_cfg: dict, raw: Path, features: Path, out_di
 
     # ---- crowd dynamics from the filtered capital paths (build-features output)
     crowd = {"kappa0": {}, "kappa_rw": 0.004, "p_unwind": 0.002, "rebalance_every": {}, "noise_flow": 0.03,
-             "source": "defaults (run build-features first)"}
+             "source": "defaults (run build-features first)", "assumed": False}
     km = pd.read_parquet(features / "kappa_mean.parquet") if (features / "kappa_mean.parquet").exists() else None
-    if km is not None:
+    if crowd_source == "assumed":
+        # Gate A failed: crowd capital is not measurable from public daily order flow (the index-fund positive
+        # control shows the filter is biased toward zero).  The crowd is then a stated scenario: the prior sizes
+        # in configs/wrds.yaml, scaled by each strategy's gross-weight share in the simulated stocks.
+        crowd["assumed"] = True
+        crowd["source"] = ("ASSUMED crowd capital: prior sizes from configs/wrds.yaml scaled to the simulated stocks "
+                           "(Gate A failed - crowd capital is not measurable from public daily order flow)")
+        crowd["universe_share"], crowd["prior_full_universe"] = {}, {}
+        for k in used:
+            prior = float(wrds_cfg.get("kappa0", {}).get(k, 1000.0)) * float(crowd_scale)
+            held = M["factors"].get(k, {}).get("held")
+            share = 1.0
+            if held is not None:
+                H = held.reindex(index=dates).abs()
+                g_all = H.sum(1)
+                g_sub = H.reindex(columns=permnos).sum(1)
+                ok = g_all > 0
+                share = float((g_sub[ok] / g_all[ok]).mean()) if ok.any() else 1.0
+            crowd["prior_full_universe"][k] = prior
+            crowd["universe_share"][k] = share
+            crowd["kappa0"][k] = max(prior * share, 1.0)
+            log(f"crowd {k}: ASSUMED ${prior:,.0f}M on the full universe x {share:.1%} gross weight in these stocks "
+                f"= ${crowd['kappa0'][k]:,.0f}M")
+    elif km is not None:
         km = km.loc[(km.index >= dates[0]) & (km.index <= dates[-1])]
         crowd["source"] = "filtered capital from build-features"
         rws = []
@@ -152,16 +176,15 @@ def calibrate(wrds_cfg: dict, train_cfg: dict, raw: Path, features: Path, out_di
         pu = features / "p_unwind.parquet"
         if pu.exists():
             crowd["p_unwind"] = float(np.clip(pd.read_parquet(pu)["p_unwind"].mean(), 1e-4, 0.05))
-        oi = features / "oi.parquet"
-        adv = features / "adv.parquet"
-        if oi.exists() and adv.exists():
-            ratio = (pd.read_parquet(oi).reindex(columns=permnos) / pd.read_parquet(adv).reindex(columns=permnos)).loc[dates[0]:dates[-1]]
-            x = ratio.values[np.isfinite(ratio.values)]
-            if len(x):
-                crowd["noise_flow"] = float(np.clip(1.4826 * np.median(np.abs(x - np.median(x))), 1e-3, 0.5))
     else:
         for k in used:
             crowd["kappa0"][k] = 1000.0
+    oi_f, adv_f = features / "oi.parquet", features / "adv.parquet"
+    if oi_f.exists() and adv_f.exists():                      # order-flow noise level (not crowd capital)
+        ratio = (pd.read_parquet(oi_f).reindex(columns=permnos) / pd.read_parquet(adv_f).reindex(columns=permnos)).loc[dates[0]:dates[-1]]
+        x = ratio.values[np.isfinite(ratio.values)]
+        if len(x):
+            crowd["noise_flow"] = float(np.clip(1.4826 * np.median(np.abs(x - np.median(x))), 1e-3, 0.5))
     for k in used:
         f = M["factors"].get(k, {}).get("formation")
         idx = np.flatnonzero(f.loc[dates].values) if f is not None else []
@@ -207,7 +230,11 @@ def calibrate(wrds_cfg: dict, train_cfg: dict, raw: Path, features: Path, out_di
     })
     cfg.setdefault("env", {})["neutrality"] = "sector"
     config_out.parent.mkdir(parents=True, exist_ok=True)
-    config_out.write_text("# Written by `crowdrl calibrate` - simulator calibrated to WRDS data "
-                          f"{summary['sample']['start']} .. {summary['sample']['end']}\n" + yaml.safe_dump(cfg, sort_keys=False))
+    head = ("# Written by `crowdrl calibrate` - simulator calibrated to WRDS data "
+            f"{summary['sample']['start']} .. {summary['sample']['end']}\n")
+    if crowd["assumed"]:
+        head += "# CROWD CAPITAL IS ASSUMED (scenario), not measured: Gate A failed on public data.\n"
+        cfg["market"]["crowd_assumed"] = True
+    config_out.write_text(head + yaml.safe_dump(cfg, sort_keys=False))
     log(f"wrote {out_dir / 'calibration.json'}, {npz} and {config_out}")
     return summary

@@ -1,3 +1,4 @@
+import { AssumedCrowdBanner } from "@/components/AssumedCrowd";
 import React, { useMemo, useState } from "react";
 import { AnimatedTabs, BentoCard, CardSpotlight, Empty, Pill, Section } from "@/components/aceternity";
 import { Bars, Lines } from "@/components/charts";
@@ -36,6 +37,7 @@ export default function Capacity() {
 
   return (
     <div className="space-y-10 pt-8">
+      <AssumedCrowdBanner />
       <Section title="Capacity curves" subtitle="Net information ratio against AUM. Capacity is the AUM where a policy's net IR falls to half its value at the smallest AUM. All policies trade the same signals through the same constraint layer and impact simulator."
         right={<AnimatedTabs tabs={Ys.map((v) => ({ id: v, label: `Y = ${v}` }))} value={y} onChange={setY} layoutId="ytab" size="sm" />}>
         <CardSpotlight>
