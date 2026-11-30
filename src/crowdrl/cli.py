@@ -397,9 +397,9 @@ def main(argv=None):
     s.add_argument("--stocks", type=int, default=60, help="largest stocks that stay in the universe throughout")
     s.add_argument("--signals", nargs="+", default=["value", "momentum", "reversal"])
     s.add_argument("--train-end", help="use data up to this date only (replay tests after it)")
-    s.add_argument("--crowd", choices=["filtered", "assumed"], default="filtered",
-                   help="crowd capital in the simulator: filtered from order flow, or ASSUMED (prior sizes in "
-                        "configs/wrds.yaml, labelled as a scenario everywhere) - use when Gate A failed")
+    s.add_argument("--crowd", choices=["filtered", "holdings", "assumed"], default="filtered",
+                   help="crowd capital in the simulator: filtered from daily order flow; MEASURED from 13F "
+                        "institutional holdings; or ASSUMED (prior sizes in configs/wrds.yaml, labelled as a scenario)")
     s.add_argument("--crowd-scale", type=float, default=1.0, help="multiply the assumed crowd (scenario analysis)")
     s.set_defaults(fn=cmd_calibrate)
     s = sub.add_parser("replay", help="historical replay of P0-P6 with the impact overlay; capacity on history")

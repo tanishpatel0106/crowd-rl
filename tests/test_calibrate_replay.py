@@ -64,3 +64,19 @@ def test_assumed_crowd_scenario_is_scaled_and_labelled(tmp_path):
     assert cfg["market"]["crowd_assumed"] is True
     env = build_world(cfg)
     assert env.mcfg.crowd_assumed
+
+
+def test_crowd_measured_from_13f_holdings(tmp_path):
+    """--crowd holdings: the fake 13F carries a $3bn momentum crowd's long leg; the calibrated crowd is measured
+    from those holdings (not assumed, not from order flow)."""
+    raw, feat, res = tmp_path / "raw", tmp_path / "features", tmp_path / "results"
+    make_fake_wrds(raw, n_stocks=60, kappa_mom=3000.0)
+    build_features(WRDS, raw, feat, verbose=False, robustness=False)
+    train_cfg = {"env": {"aum_grid": [100.0, 1000.0], "Y_band": [1.0], "beta_band": [0.5]}, "train": {"iters": 2}}
+    cal = calibrate(WRDS, train_cfg, raw, feat, res, tmp_path / "calibrated.yaml", n_stocks=20,
+                    train_end="2012-06-30", verbose=False, crowd_source="holdings")
+    c = cal["crowd"]
+    assert c["holdings"] and not c["assumed"] and c["source"].startswith("MEASURED from 13F")
+    assert abs(c["measured_13f"]["momentum"]["median_musd"] / 3000 - 1) < 0.4
+    assert c["kappa0"]["momentum"] > 10 * c["kappa0"]["value"]          # no value crowd planted
+    build_world(yaml.safe_load((tmp_path / "calibrated.yaml").read_text()))

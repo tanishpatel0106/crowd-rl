@@ -134,9 +134,57 @@ def calibrate(wrds_cfg: dict, train_cfg: dict, raw: Path, features: Path, out_di
 
     # ---- crowd dynamics from the filtered capital paths (build-features output)
     crowd = {"kappa0": {}, "kappa_rw": 0.004, "p_unwind": 0.002, "rebalance_every": {}, "noise_flow": 0.03,
-             "source": "defaults (run build-features first)", "assumed": False}
+             "source": "defaults (run build-features first)", "assumed": False, "holdings": False}
     km = pd.read_parquet(features / "kappa_mean.parquet") if (features / "kappa_mean.parquet").exists() else None
-    if crowd_source == "assumed":
+    def _share(k):
+        """gross-weight share of strategy k held in the simulated stocks (crowd capital is per full universe)"""
+        held = M["factors"].get(k, {}).get("held")
+        if held is None:
+            return 1.0
+        H = held.reindex(index=dates).abs()
+        g_all, g_sub = H.sum(1), H.reindex(columns=permnos).sum(1)
+        ok = g_all > 0
+        return float((g_sub[ok] / g_all[ok]).mean()) if ok.any() else 1.0
+
+    if crowd_source == "holdings":
+        # crowd capital MEASURED from 13F institutional holdings (the design's holdings-level measurement), not
+        # from daily order flow (which fails the index-fund positive control)
+        from .pipeline_real import anchors_13f
+
+        facs = {k: f for k, f in M["factors"].items() if f.get("held") is not None}
+        anchors, nq = anchors_13f(wrds_cfg, raw, facs, M["names"], ret.columns, M["prc"], me, univ, start, end, log)
+        crowd["holdings"] = True
+        crowd["source"] = ("MEASURED from 13F institutional holdings: median quarterly size-controlled long-leg "
+                           "capital reading over the calibration window, scaled to the simulated stocks")
+        crowd["measured_13f"], crowd["universe_share"] = {}, {}
+        if anchors is None or not len(anchors):
+            raise ValueError("no 13F capital readings - check data/raw/tfn (crowdrl extract --only 13f --status)")
+        a = anchors[(anchors["quarter"] >= dates[0]) & (anchors["quarter"] <= dates[-1])]
+        rws = []
+        for k in used:
+            col = f"kappa_{k}"
+            x = a[col].dropna().to_numpy() if col in a else np.array([])
+            share = _share(k)
+            crowd["universe_share"][k] = share
+            if len(x) == 0:
+                crowd["kappa0"][k] = 1.0
+                log(f"crowd {k}: no 13F readings - no crowd")
+                continue
+            med = float(np.median(x))
+            st = {"quarters": int(len(x)), "median_musd": med, "mean_musd": float(x.mean()),
+                  "se_mean_musd": float(x.std(ddof=1) / np.sqrt(len(x))) if len(x) > 1 else None,
+                  "share_quarters_positive": float((x > 0).mean())}
+            crowd["measured_13f"][k] = st
+            crowd["kappa0"][k] = max(med * share, 1.0)
+            if med > 0 and len(x) >= 8:
+                rws.append(float(np.std(np.diff(x), ddof=1) / med / np.sqrt(63)))
+            log(f"crowd {k}: MEASURED from 13F: median ${med:,.0f}M over {len(x)} quarters "
+                f"(mean ${st['mean_musd']:,.0f}M, {st['share_quarters_positive']:.0%} of quarters > 0) "
+                f"x {share:.1%} in these stocks = ${crowd['kappa0'][k]:,.0f}M"
+                + ("" if med > 0 else "  -> holdings show no long-leg crowd: none in the simulator"))
+        if rws:
+            crowd["kappa_rw"] = float(np.clip(np.median(rws), 1e-4, 0.05))
+    elif crowd_source == "assumed":
         # Gate A failed: crowd capital is not measurable from public daily order flow (the index-fund positive
         # control shows the filter is biased toward zero).  The crowd is then a stated scenario: the prior sizes
         # in configs/wrds.yaml, scaled by each strategy's gross-weight share in the simulated stocks.
@@ -146,14 +194,7 @@ def calibrate(wrds_cfg: dict, train_cfg: dict, raw: Path, features: Path, out_di
         crowd["universe_share"], crowd["prior_full_universe"] = {}, {}
         for k in used:
             prior = float(wrds_cfg.get("kappa0", {}).get(k, 1000.0)) * float(crowd_scale)
-            held = M["factors"].get(k, {}).get("held")
-            share = 1.0
-            if held is not None:
-                H = held.reindex(index=dates).abs()
-                g_all = H.sum(1)
-                g_sub = H.reindex(columns=permnos).sum(1)
-                ok = g_all > 0
-                share = float((g_sub[ok] / g_all[ok]).mean()) if ok.any() else 1.0
+            share = _share(k)
             crowd["prior_full_universe"][k] = prior
             crowd["universe_share"][k] = share
             crowd["kappa0"][k] = max(prior * share, 1.0)

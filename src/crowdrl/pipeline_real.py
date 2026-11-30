@@ -158,6 +158,47 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
             "factors": factors, "names": names, "start": start, "end": end}
 
 
+def anchors_13f(cfg, raw: Path, factors: dict, names, cols, prc, me, univ, start, end, log=lambda *a: None,
+                lap=lambda: ""):
+    """Quarterly capital readings per strategy from 13F institutional holdings (size-controlled long-leg
+    regression, crowd.pipeline.quarterly_13f_anchor).  Returns (anchors DataFrame or None, n quarters)."""
+    s_lo = start - pd.Timedelta(days=200)
+
+    def _s34_reduce(x):
+        x = x[(x["rdate"] >= s_lo) & (x["rdate"] <= end)]
+        return x.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
+
+    if not len(factors):
+        return None, 0
+    log("13F: totalling manager holdings per security and quarter (one file at a time) ...")
+    agg = _read(raw / "tfn", "s34", columns=["rdate", "cusip", "shares"], reduce=_s34_reduce)
+    if agg is None:
+        return None, 0
+    agg = agg.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
+    s = cusip_to_permno(agg, names, "rdate")
+    log(f"13F: {len(agg):,} security-quarters, {len(s):,} linked to CRSP "
+        f"({s.attrs.get('unmatched', 0):,} not in CRSP: ETFs, ADRs, etc.)")
+    s = s[s["permno"].isin(cols)].copy()
+    s["permno"] = s["permno"].astype("int64")
+    # price on (or just before) each report date: only the quarter-end rows of the price panel are needed
+    rd = pd.DatetimeIndex(sorted(s["rdate"].unique()))
+    px = prc.reindex(index=prc.index.union(rd)).ffill().reindex(rd)
+    s["prc"] = px.to_numpy()[rd.get_indexer(s["rdate"]), px.columns.get_indexer(s["permno"])]
+    s["dollars"] = s["shares"] * s["prc"] / 1e6
+    inst = s.groupby(["rdate", "permno"])["dollars"].sum().unstack()
+    held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()
+              if f.get("held") is not None}             # passive index money is not in the 13F channel
+    avail = pd.Series(inst.index + pd.Timedelta(days=45), index=inst.index)
+    size_q = me.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
+    univ_q = univ.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
+    a_info = {}
+    anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)), size=size_q,
+                                   universe=univ_q, info=a_info)
+    log(f"13F anchors: {len(anchors)} of {len(inst)} quarters"
+        + (f"; skipped: {a_info['skip_reasons']}" if a_info.get("skip_reasons") else "") + f"  [{lap()}]")
+    return anchors, len(inst)
+
+
 def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robustness: bool = True) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     log = lambda *a: print(*a, flush=True) if verbose else None
@@ -230,42 +271,9 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
                 f"{int((fip != 0).sum()):,}  [{_lap()}]")
 
     # ---------------- 13F anchors
-    anchors = None
-    anchor_quarters = 0
-    s_lo = start - pd.Timedelta(days=200)
-
-    def _s34_reduce(x):
-        x = x[(x["rdate"] >= s_lo) & (x["rdate"] <= end)]
-        return x.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
-
-    agg = None
-    if len(factors):
-        log("13F: totalling manager holdings per security and quarter (one file at a time) ...")
-        agg = _read(raw / "tfn", "s34", columns=["rdate", "cusip", "shares"], reduce=_s34_reduce)
-    if agg is not None:
-        agg = agg.groupby(["rdate", "cusip"], as_index=False)["shares"].sum()
-        s = cusip_to_permno(agg, names, "rdate")
-        log(f"13F: {len(agg):,} security-quarters, {len(s):,} linked to CRSP "
-            f"({s.attrs.get('unmatched', 0):,} not in CRSP: ETFs, ADRs, etc.)")
-        s = s[s["permno"].isin(cols)].copy()
-        s["permno"] = s["permno"].astype("int64")
-        # price on (or just before) each report date: only the quarter-end rows of the price panel are needed
-        rd = pd.DatetimeIndex(sorted(s["rdate"].unique()))
-        px = prc.reindex(index=prc.index.union(rd)).ffill().reindex(rd)
-        s["prc"] = px.to_numpy()[rd.get_indexer(s["rdate"]), px.columns.get_indexer(s["permno"])]
-        s["dollars"] = s["shares"] * s["prc"] / 1e6
-        inst = s.groupby(["rdate", "permno"])["dollars"].sum().unstack()
-        held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()
-                  if f.get("held") is not None}             # passive index money is not in the 13F channel
-        avail = pd.Series(inst.index + pd.Timedelta(days=45), index=inst.index)
-        size_q = me.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
-        univ_q = univ.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
-        a_info = {}
-        anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)), size=size_q,
-                                       universe=univ_q, info=a_info)
-        log(f"13F anchors: {len(anchors)} of {len(inst)} quarters"
-            + (f"; skipped: {a_info['skip_reasons']}" if a_info.get("skip_reasons") else "") + f"  [{_lap()}]")
-        anchor_quarters = len(inst)
+    anchors, anchor_quarters = anchors_13f(cfg, raw, factors, names, cols, prc, me, univ, start, end, log, _lap)
+    if anchors is not None and len(anchors):
+        anchors.to_parquet(out / "anchors_13f.parquet")
 
     # ---------------- execution profile (estimated on the first third, then frozen)
     names_f = list(factors)

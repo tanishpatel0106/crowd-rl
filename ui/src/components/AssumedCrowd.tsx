@@ -5,6 +5,19 @@ import { usePoll } from "@/lib/api";
 /** Shown on every simulation / RL page when `crowdrl calibrate --crowd assumed` was used. */
 export function AssumedCrowdBanner() {
   const { data: cal } = usePoll<any>("/api/calibration", 15000);
+  if (cal?.crowd?.holdings) {
+    const k = cal.crowd.kappa0 || {};
+    return (
+      <div className="rounded-xl border border-cyan-400/30 bg-cyan-400/[0.07] p-4 text-sm text-cyan-100">
+        <div className="font-semibold">Crowd capital measured from 13F institutional holdings</div>
+        <p className="mt-1 text-cyan-100/80">
+          Median quarterly capital reading per strategy over the calibration window (size-controlled, long leg), scaled to the
+          simulated stocks: {Object.entries(k).map(([n, v]: any) => `${n} $${Math.round(v).toLocaleString()}M`).join(", ")}.
+          Daily order flow is not used for crowd capital (it fails the index-fund positive control).
+        </p>
+      </div>
+    );
+  }
   if (!cal?.crowd?.assumed) return null;
   const k = cal.crowd.kappa0 || {};
   return (
