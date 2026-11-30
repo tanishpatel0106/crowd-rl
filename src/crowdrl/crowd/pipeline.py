@@ -76,7 +76,8 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
                      beta_mkt: pd.DataFrame | None = None, anchors: pd.DataFrame | None = None,
                      rw_frac: float = 0.004, unwind_speed: float = 0.08, horizon: int = 5, progress: bool = False,
                      size: pd.DataFrame | None = None, adapt_noise: bool = True,
-                     universe: pd.DataFrame | None = None, qhat_out: np.ndarray | None = None) -> dict:
+                     universe: pd.DataFrame | None = None, qhat_out: np.ndarray | None = None,
+                     change_readings: bool = False) -> dict:
     """Run the IMM filter day by day (causal).
 
     size:        lagged market cap panel; with it each daily regression controls for market-wide flow
@@ -84,6 +85,11 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
     adapt_noise: OLS standard errors ignore cross-stock correlation in order imbalance and understate
                  measurement noise; scale R by a causal running estimate of the innovation variance.
     qhat_out:    optional (T, H, N) array (e.g. a memory-mapped .npy) the crowd forecasts are written into.
+    change_readings: also use the daily coefficient on current holdings as a reading of the capital *change*.
+                 Off by default: persistent holdings-aligned order flow that is not rebalancing (e.g. trend-chasing
+                 investors) biases that coefficient every day, and the filter integrates the bias into a drift in
+                 capital over long samples.  Holdings stay in each regression as controls, which absorbs that flow;
+                 capital is measured from rebalance-window readings and 13F anchors, as in the research design.
     Memory: rebalance trades are kept only on formation dates, execution-smoothed trades are built day by day,
     and holdings are read in place from the factor panels, so the full sample fits on a laptop.
     """
@@ -224,7 +230,7 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
             idx = np.flatnonzero(lv)
             meas.append((imm.H_level(idx), beta[:K][lv], se[:K][lv] ** 2))
         ch = active[K:] & np.isfinite(beta[K:]) & np.isfinite(se[K:])
-        if ch.any():
+        if change_readings and ch.any():
             idx = np.flatnonzero(ch)
             meas.append((imm.H_change(idx), beta[K:][ch], se[K:][ch] ** 2))
         while anchors is not None and a_ptr < len(anchors) and anchors["date_available"].iloc[a_ptr] <= dates[t]:

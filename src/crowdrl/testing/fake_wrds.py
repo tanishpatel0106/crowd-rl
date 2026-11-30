@@ -20,7 +20,11 @@ from ..impact.cost_model import EPS_Z
 
 
 def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", end: str = "2013-12-31",
-                   kappa_mom: float = 3000.0, seed: int = 0, n_funds: int = 12, holdings_per_fund: int = 40) -> dict:
+                   kappa_mom: float = 3000.0, seed: int = 0, n_funds: int = 12, holdings_per_fund: int = 40,
+                   trend_flow: float = 0.0) -> dict:
+    """trend_flow ($M per unit of momentum weight): persistent buying of the momentum long leg (and selling of
+    the short leg) every day, unrelated to rebalancing - e.g. trend-chasing investors.  Real data has flows like
+    this; a filter that reads daily holdings-aligned imbalance as capital changes drifts on it."""
     rng = np.random.default_rng(seed)
     root = Path(root)
     dates = pd.bdate_range(start, end)
@@ -39,6 +43,7 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     omega = default_profile()
     form = monthly_formation(dates)
     other = 0.04 * V * rng.standard_normal((T, N))
+    trend = np.zeros((T, N))
     mis = 0.06 * V * rng.standard_normal((T, N))
     ret = np.zeros((T, N))
     d = np.zeros((T, N))
@@ -59,11 +64,13 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
             w = w_drift
         held_w[t] = w
         q[t] = kappa_mom * sum(omega[s] * d[t - s] for s in range(len(omega)) if t - s >= 0)
-        flow = q[t] + other[t]                                   # true net order flow ($M)
+        if t > 0 and trend_flow:
+            trend[t] = trend_flow * held_w[t - 1]
+        flow = q[t] + other[t] + trend[t]                                   # true net order flow ($M)
         z = flow / V
         ret[t] = base[t] + 0.8 * sigma * z * (z * z + EPS_Z ** 2) ** (-0.25)
         lr[t] = np.log1p(ret[t])
-    oi = q + other + mis                                         # Lee-Ready measured imbalance
+    oi = q + other + trend + mis                                 # Lee-Ready measured imbalance
     mom = {"held": pd.DataFrame(held_w, index=dates, columns=permnos)}
     prc = 30.0 * np.exp(np.cumsum(np.log1p(ret), 0))
     openprc = prc / (1 + 0.7 * ret)                            # intraday share of the day's move
@@ -176,4 +183,4 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     for y in sorted(set(dates.year)):
         w(iid[pd.DatetimeIndex(iid["date"]).year == y], "taq_iid", f"year={y}")
     return {"files": out, "kappa_mom": kappa_mom,
-            "truth": {"q": pd.DataFrame(q, index=dates, columns=permnos), "flow": pd.DataFrame(q + other, index=dates, columns=permnos), "V": V, "sigma": sigma}, "omega": omega.tolist(), "dates": (str(dates[0].date()), str(dates[-1].date()))}
+            "truth": {"q": pd.DataFrame(q, index=dates, columns=permnos), "flow": pd.DataFrame(q + other + trend, index=dates, columns=permnos), "trend": pd.DataFrame(trend, index=dates, columns=permnos), "V": V, "sigma": sigma}, "omega": omega.tolist(), "dates": (str(dates[0].date()), str(dates[-1].date()))}

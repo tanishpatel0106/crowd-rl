@@ -275,8 +275,14 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     qhat_mm.flush()
     log(f"crowd filter done; measurement-noise scale {res['r_scale'].iloc[-1]:.2f}  [{_lap()}]")
     if res["skip_reasons"]:
-        log(f"daily regressions skipped: {res['skip_reasons']}")
-        for ex in res["skip_examples"]:
+        sk = dict(res["skip_reasons"])
+        no_oi = sk.pop("no usable rows", 0)
+        if no_oi:
+            log(f"{no_oi} days without order-imbalance data were skipped (e.g. before millisecond Daily TAQ, "
+                f"which starts in September 2003)")
+        if sk:
+            log(f"daily regressions skipped: {sk}")
+        for ex in [e for e in res["skip_examples"] if e["reason"] != "no usable rows"]:
             log(f"  e.g. {ex['date']}: {ex['reason']} (rows {ex['rows']}, condition {ex['cond']}) "
                 f"column scales {ex['col_norms']}")
     diag, issues = _diagnostics(res, factors, dates, names_f, kappa0, anchors, anchor_quarters)
