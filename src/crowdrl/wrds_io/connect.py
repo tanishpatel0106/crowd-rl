@@ -66,12 +66,26 @@ def list_tables(library: str) -> list[str]:
 
 
 def check_access(tables: list[str]) -> pd.DataFrame:
-    """Try `select 1 from lib.table limit 1` for each table; returns access report."""
+    """Log in ONCE, then try `select 1 from lib.table limit 1` for each table on that same connection.
+
+    A single login means a single Duo push.  If the login itself is rejected, no table is tried (repeated
+    failed logins can trigger Duo rate limits or lock the account) and the exception is raised with the reason.
+    """
+    import sqlalchemy as sa
+
     rows = []
-    for t in tables:
-        try:
-            query(f"select 1 from {t} limit 1")
-            rows.append({"table": t, "ok": True, "error": ""})
-        except Exception as e:  # noqa: BLE001 - report every failure verbatim
-            rows.append({"table": t, "ok": False, "error": " ".join(str(e).split())[:300]})
+    eng = engine(pool_size=1)
+    try:
+        with eng.connect() as conn:
+            who = conn.execute(sa.text("select current_user")).scalar()
+            print(f"Logged in to WRDS as {who}.", flush=True)
+            for t in tables:
+                try:
+                    with conn.begin_nested():
+                        conn.execute(sa.text(f"select 1 from {t} limit 1"))
+                    rows.append({"table": t, "ok": True, "error": ""})
+                except Exception as e:  # noqa: BLE001 - report every failure verbatim
+                    rows.append({"table": t, "ok": False, "error": " ".join(str(e).split())[:300]})
+    finally:
+        eng.dispose()
     return pd.DataFrame(rows)

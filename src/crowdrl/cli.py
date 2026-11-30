@@ -216,7 +216,13 @@ def cmd_wrds_check(args):
     pat = cfg.get("taq_iid", {}).get("table_pattern")
     if pat:
         tables.append(pat.format(year=cfg["sample"]["start_year"]))
-    print(check_access(tables).to_string(index=False))
+    from .wrds_io.plan import connection_hint, err_text
+
+    try:
+        print(check_access(tables).to_string(index=False))
+    except Exception as e:  # noqa: BLE001
+        print(f"Cannot log in to WRDS: {err_text(e)}\n{connection_hint(e)}")
+        sys.exit(1)
 
 
 def cmd_wrds_describe(args):
