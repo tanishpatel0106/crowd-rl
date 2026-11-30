@@ -141,6 +141,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
 
     # ---------------- 13F anchors
     anchors = None
+    anchor_quarters = 0
     s34 = _read(raw / "tfn", "s34")
     if s34 is not None and len(factors):
         s34 = s34[(s34["rdate"] >= start - pd.Timedelta(days=200)) & (s34["rdate"] <= end)]
@@ -160,8 +161,13 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
         held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()}
         avail = pd.Series(inst.index + pd.Timedelta(days=45), index=inst.index)
         size_q = me.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
-        anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)), size=size_q)
-        log(f"13F anchors: {len(anchors)} quarters  [{_lap()}]")
+        univ_q = univ.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
+        a_info = {}
+        anchors = quarterly_13f_anchor(inst, held_q, avail, ridge=float(cfg.get("ridge", 0.0)), size=size_q,
+                                       universe=univ_q, info=a_info)
+        log(f"13F anchors: {len(anchors)} of {len(inst)} quarters"
+            + (f"; skipped: {a_info['skip_reasons']}" if a_info.get("skip_reasons") else "") + f"  [{_lap()}]")
+        anchor_quarters = len(inst)
 
     # ---------------- execution profile (estimated on the first third, then frozen)
     names_f = list(factors)
@@ -179,9 +185,15 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     kappa0 = np.array([cfg.get("kappa0", {}).get(k, 1000.0) for k in names_f], float)
     log(f"crowd filter over {len(dates)} days ...")
     size = me.shift(1).reindex(index=dates, columns=cols)
-    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose, size=size)
+    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose, size=size,
+                           universe=univ.reindex(index=dates, columns=cols))
     log(f"crowd filter done; measurement-noise scale {res['r_scale'].iloc[-1]:.2f}  [{_lap()}]")
-    diag, issues = _diagnostics(res, factors, dates, names_f, kappa0, anchors)
+    if res["skip_reasons"]:
+        log(f"daily regressions skipped: {res['skip_reasons']}")
+        for ex in res["skip_examples"]:
+            log(f"  e.g. {ex['date']}: {ex['reason']} (rows {ex['rows']}, condition {ex['cond']}) "
+                f"column scales {ex['col_norms']}")
+    diag, issues = _diagnostics(res, factors, dates, names_f, kappa0, anchors, anchor_quarters)
     for msg in issues:
         log("WARNING:", msg)
 
@@ -218,7 +230,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     return {"gate_a": gate, "meta": meta}
 
 
-def _diagnostics(res, factors, dates, names_f, kappa0, anchors, min_formations: int = 8):
+def _diagnostics(res, factors, dates, names_f, kappa0, anchors, anchor_quarters: int = 0, min_formations: int = 8):
     """Checks that decide whether the crowd estimates (and therefore Gate A) can be interpreted."""
     k = res["kappa_mean"]
     by_day = [z for z in res["innovations_by_day"] if len(z)]
@@ -231,6 +243,11 @@ def _diagnostics(res, factors, dates, names_f, kappa0, anchors, min_formations: 
             n: round(float((k[n] < -2 * np.sqrt(res["kappa_var"][n].clip(lower=0))).mean()), 3) for n in names_f},
         "kappa_max_abs_over_prior": {n: round(float(k[n].abs().max() / max(kappa0[i], 1e-9)), 2) for i, n in enumerate(names_f)},
         "daily_readings": {n: int(res["readings"][f"beta_{n}"].notna().sum()) for n in names_f},
+        "days_with_trade_vector_active": res["active_days"],
+        "daily_regressions_skipped": res["skip_reasons"],
+        "posterior_sd_over_prior_sd": {n: round(float(np.sqrt(max(res["kappa_var"][n].iloc[-1], 0)) / (0.5 * kappa0[i])), 3)
+                                       for i, n in enumerate(names_f)},
+        "quarters_13f": int(anchor_quarters),
         "anchors_13f": int(len(anchors)) if anchors is not None else 0,
         "measurement_noise_scale": round(float(res["r_scale"].iloc[-1]), 3),
         "filter_innovation_var": round(float(np.var(late)), 3) if len(late) else None,
@@ -247,6 +264,16 @@ def _diagnostics(res, factors, dates, names_f, kappa0, anchors, min_formations: 
     for n, v in diag["kappa_max_abs_over_prior"].items():
         if v > 50:
             issues.append(f"{n}: filtered capital reached {v:.0f}x its prior - estimates are not credible")
+    for n in names_f:
+        act, got = diag["days_with_trade_vector_active"][n], diag["daily_readings"][n]
+        if act >= 10 and got < 0.5 * act:
+            issues.append(f"{n}: crowd readings on only {got} of {act} days when its trades were active "
+                          f"(see 'daily regressions skipped' above)")
+        if diag["formations_in_sample"][n] >= min_formations and diag["posterior_sd_over_prior_sd"][n] > 0.9:
+            issues.append(f"{n}: the data barely moved its capital estimate (posterior uncertainty "
+                          f"{diag['posterior_sd_over_prior_sd'][n]:.0%} of the prior's) - not identified")
+    if anchor_quarters and diag["anchors_13f"] == 0:
+        issues.append(f"13F: none of {anchor_quarters} quarters produced a capital reading (see the 13F line above)")
     iv = diag["filter_innovation_var"]
     if iv is not None and not (0.5 <= iv <= 2.0):
         issues.append(f"filter innovation variance {iv:.2f} outside 0.5-2.0 (filter miscalibrated)")

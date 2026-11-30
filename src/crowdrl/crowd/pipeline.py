@@ -16,15 +16,23 @@ from .imm_filter import IMMConfig, IMMFilter
 
 
 def quarterly_13f_anchor(inst_dollars: pd.DataFrame, held: dict[str, pd.DataFrame], date_available: pd.Series,
-                         ridge: float = 0.0, size: pd.DataFrame | None = None) -> pd.DataFrame:
+                         ridge: float = 0.0, size: pd.DataFrame | None = None,
+                         universe: pd.DataFrame | None = None, info: dict | None = None) -> pd.DataFrame:
     """Capital level per strategy from aggregate institutional (13F) holdings.
 
     inst_{i,q} = a + c * size_{i,q} + sum_k kappa_k * max(w^{(k)}_{i,q}, 0) + e
     Institutions hold most stocks roughly in proportion to market cap (passive and benchmark money);
     without the size term any factor that tilts to large caps absorbs that money as "capital".
     13F is long-only, so only the long leg of each strategy is visible.  WLS with weights 1/size
-    (dollar holdings are noisier in bigger names).  Readings enter the filter at date_available[q].
+    (dollar holdings are noisier in bigger names), on the investable universe only.  Readings enter
+    the filter at date_available[q].  `info` (if given) collects why quarters were skipped.
     """
+    from collections import Counter
+
+    from .cross_section import wls
+
+    info = {} if info is None else info
+    reasons: Counter = Counter()
     rows = []
     names = list(held)
     for q in inst_dollars.index:
@@ -34,31 +42,34 @@ def quarterly_13f_anchor(inst_dollars: pd.DataFrame, held: dict[str, pd.DataFram
         ok = np.isfinite(y.values) & np.isfinite(W).all(1)
         if sz is not None:
             ok &= np.isfinite(sz) & (sz > 0)
+        if universe is not None:
+            ok &= universe.reindex(index=[q]).iloc[0].reindex(y.index).fillna(False).values.astype(bool)
         if ok.sum() < 50:
+            reasons["fewer than 50 stocks with holdings, weights and size"] += 1
             continue
         act = np.abs(W[ok]).sum(0) > 1e-12          # strategies not yet formed carry no information
         if not act.any():
+            reasons["no strategy formed yet"] += 1
             continue
         base = [np.ones(ok.sum())] + ([sz[ok]] if sz is not None else [])
         XX = np.column_stack(base + [W[ok][:, act]])
         yy = y.values[ok]
         if sz is None:                               # legacy: no size control (biased; kept for tests)
             XX, yy = XX[:, 1:], yy - yy.mean()
-        sw = 1.0 / np.sqrt(sz[ok]) if sz is not None else np.ones(ok.sum())
-        Xw, yw = XX * sw[:, None], yy * sw
+        wt = 1.0 / sz[ok] if sz is not None else None
         nb = XX.shape[1] - act.sum()
-        XtX = Xw.T @ Xw + ridge * np.diag([0.0] * nb + [1.0] * int(act.sum()))
-        if np.linalg.cond(XtX) > 1e14:
+        qi = {}
+        coef, se_all, _ = wls(yy, XX, wt, info=qi)
+        if coef is None:
+            reasons[qi.get("reason", "unknown")] += 1
             continue
-        coef = np.linalg.solve(XtX, Xw.T @ yw)
-        e = yw - Xw @ coef
-        cov = e @ e / max(len(yw) - XX.shape[1], 1) * np.linalg.inv(XtX)
         b = np.full(len(names), np.nan)
         se = np.full(len(names), np.nan)
         b[act] = coef[nb:]
-        se[act] = np.sqrt(np.maximum(np.diag(cov)[nb:], 0))
+        se[act] = se_all[nb:]
         rows.append({"quarter": q, "date_available": date_available[q], **{f"kappa_{k}": v for k, v in zip(names, b)},
                      **{f"se_{k}": v for k, v in zip(names, se)}})
+    info["skip_reasons"] = dict(reasons)
     return pd.DataFrame(rows)
 
 
@@ -66,7 +77,8 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
                      V: pd.DataFrame, omega: np.ndarray, kappa0: np.ndarray, fip: pd.DataFrame | None = None,
                      beta_mkt: pd.DataFrame | None = None, anchors: pd.DataFrame | None = None,
                      rw_frac: float = 0.004, unwind_speed: float = 0.08, horizon: int = 5, progress: bool = False,
-                     size: pd.DataFrame | None = None, adapt_noise: bool = True) -> dict:
+                     size: pd.DataFrame | None = None, adapt_noise: bool = True,
+                     universe: pd.DataFrame | None = None) -> dict:
     """Run the IMM filter day by day (causal).
 
     size:        lagged market cap panel; with it each daily regression controls for market-wide flow
@@ -93,6 +105,14 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
     Vv = V.reindex(index=dates, columns=permnos).values
     fip_v = fip.reindex(index=dates, columns=permnos).fillna(0.0).values if fip is not None else None
     size_v = size.reindex(index=dates, columns=permnos).values if size is not None else None
+    univ_v = (universe.reindex(index=dates, columns=permnos).fillna(False).values.astype(bool)
+              if universe is not None else None)
+    from collections import Counter
+
+    skip_reasons: Counter = Counter()
+    skip_examples: list = []
+    active_days = np.zeros(K, int)
+    col_names = [f"trade:{k}" for k in names] + [f"held:{k}" for k in names]
     r_scale, ew, n_innov = 1.0, 1.0, 0
     r_hist = np.ones(T)
     from tqdm import tqdm
@@ -117,8 +137,26 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
         if beta_mkt is not None:
             controls.append(beta_mkt.reindex(index=[dates[t]], columns=permnos).values[0] * np.nanmean(y))
         C = np.column_stack(controls) if controls else None
-        w = 1.0 / np.where(np.isfinite(Vv[t]) & (Vv[t] > 0), Vv[t], np.nan) ** 2
-        beta, se, active = daily_kappa_readings(y, regs, C, w)
+        rows = univ_v[t] if univ_v is not None else None
+        Vt = np.where(np.isfinite(Vv[t]) & (Vv[t] > 0), Vv[t], np.nan)
+        ref = Vt[rows] if rows is not None else Vt
+        if np.isfinite(ref).any():                      # cap the 1/V^2 weights of the least liquid names
+            Vt = np.maximum(Vt, np.nanpercentile(ref, 1))
+        w = 1.0 / Vt ** 2
+        use = rows if rows is not None else np.ones(N, bool)
+        active_days += (np.abs(X[:, t][:, use]).max(axis=1) > 1e-10) if use.any() else 0
+        info = {}
+        beta, se, active = daily_kappa_readings(y, regs, C, w, rows=rows, info=info)
+        reason = info.get("reason", "ok")
+        if reason != "ok":
+            skip_reasons[reason] += 1
+            if len(skip_examples) < 3 and reason not in ("no active regressors",):
+                names_x = [c for c, a in zip(col_names, info.get("active", np.zeros(2 * K, bool))) if a]
+                ctl = ["fip", "market", "size_flow"] if size_v is not None else ["fip"]
+                names_x += [c for c, kp in zip(ctl, info.get("controls_kept", [])) if kp]
+                skip_examples.append({"date": str(dates[t].date()), "reason": reason, "rows": info.get("n_rows"),
+                                      "cond": info.get("cond"),
+                                      "col_norms": dict(zip(names_x, np.round(info.get("col_norms", []), 6).tolist()))})
         meas = []
         lv = active[:K] & np.isfinite(beta[:K]) & np.isfinite(se[:K])
         if lv.any():
@@ -148,5 +186,7 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
             "kappa_var": pd.DataFrame(out_v, index=dates, columns=names),
             "p_unwind": pd.Series(out_p, index=dates), "q_hat": qhat, "dates": dates, "permnos": permnos,
             "readings": pd.DataFrame(readings), "r_scale": pd.Series(r_hist, index=dates),
+            "active_days": dict(zip(names, active_days.tolist())), "skip_reasons": dict(skip_reasons),
+            "skip_examples": skip_examples,
             "innovations": np.concatenate(imm.innovations) if imm.innovations else np.zeros(0),
             "innovations_by_day": imm.innovations}
