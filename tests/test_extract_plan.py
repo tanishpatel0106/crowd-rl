@@ -166,3 +166,13 @@ def test_outage_mid_run_trips_the_breaker(tmp_path, capsys):
     out = capsys.readouterr().out
     assert r["aborted"] and "Stopped early" in out
     assert len(r["failed"]) < len(ts)                                  # did not fail every remaining file
+
+
+def test_rejected_login_is_not_retried(tmp_path, capsys):
+    """An unapproved Duo push surfaces as 'PAM authentication failed': one attempt only, and say so."""
+    eng = _Flaky(_engine(tmp_path), fails=None, msg='FATAL:  PAM authentication failed for user "tanish"')
+    r = plan.run(_tasks(tmp_path / "raw"), engine=eng, show_progress=False, retry_base=0.01)
+    out = capsys.readouterr().out
+    assert eng.calls == 1 and r["aborted"]
+    assert "Duo push" in out
+    assert not plan.is_connection_error(Exception('connection to server ... failed: FATAL: PAM authentication failed'))

@@ -216,7 +216,20 @@ def err_text(e: BaseException, n: int = 500) -> str:
     return " ".join(str(e).split())[:n]
 
 
+_AUTH_MARKERS = ("authentication failed", "pam authentication", "password authentication", "no password supplied",
+                 "role does not exist", "permission denied for")
+
+
+def is_auth_error(e: BaseException) -> bool:
+    """Login rejected (wrong credentials, or on WRDS an unapproved/expired Duo push). Never retried: each
+    attempt can send another Duo push, and repeated failed logins can lock the account."""
+    msg = str(e).lower()
+    return any(m in msg for m in _AUTH_MARKERS)
+
+
 def is_connection_error(e: BaseException) -> bool:
+    if is_auth_error(e):
+        return False
     msg = str(e).lower()
     return any(m in msg for m in _CONN_MARKERS) or type(e).__name__ in ("InterfaceError",)
 
@@ -226,7 +239,11 @@ def connection_hint(e: BaseException) -> str:
     if "too many connections" in msg or "remaining connection slots" in msg:
         return ("WRDS refused more simultaneous connections for your account. Close other WRDS sessions "
                 "(notebooks, WRDS Cloud jobs) and rerun with fewer workers, e.g. --workers 2.")
-    if "password authentication failed" in msg or "authentication" in msg:
+    if "pam authentication" in msg:
+        return ("WRDS rejected the login. With Duo two-factor this usually means the push was not approved in time: "
+                "run the command again and approve the Duo push on your phone when it arrives (the connection waits "
+                "for it). If no push arrives, check WRDS_USERNAME / WRDS_PASSWORD in .env (source it) and your account.")
+    if "authentication" in msg:
         return "WRDS rejected the login. Check WRDS_USERNAME / WRDS_PASSWORD (source .env) and that your account is active."
     if "duo" in msg or "mfa" in msg or "two-factor" in msg:
         return "WRDS is asking for multi-factor approval. Approve the prompt on your phone, then rerun."
@@ -257,6 +274,8 @@ def check_connection(engine, retries: int = 2, retry_base: float = 5.0) -> None:
             return
         except Exception as e:  # noqa: BLE001
             last = e
+            if is_auth_error(e):          # never retry a rejected login (Duo pushes, account lockout)
+                break
             if attempt < retries:
                 time.sleep(retry_base * (3 ** attempt))
     raise ConnectionProblem(f"Cannot connect to WRDS: {err_text(last)}\n{connection_hint(last)}")
