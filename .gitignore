@@ -9,3 +9,8 @@ __pycache__/
 .pytest_cache/
 *.log
 results/dashboard/index_doc.json
+
+# UI: dependencies are installed locally; the built app (ui/dist) is committed so `crowdrl ui` needs no Node
+ui/node_modules/
+# local training runs (metrics for the UI)
+runs/

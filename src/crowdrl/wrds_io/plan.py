@@ -95,6 +95,34 @@ def _fmt_bytes(n: float) -> str:
     return f"{n:.1f}TB"
 
 
+def status_summary(tasks: list[Task]) -> dict:
+    """Structured status of planned files (no WRDS access, no writes) - used by the UI."""
+    import pyarrow.parquet as pq
+
+    groups: dict[str, dict] = {}
+    for t in tasks:
+        st = t.status()
+        g = groups.setdefault(t.group, {"group": t.group, "done": 0, "stale": 0, "missing": 0, "rows": 0, "bytes": 0,
+                                        "files": []})
+        g[st] += 1
+        rows = None
+        if st == "done":
+            rows = t.meta().get("rows")
+            if rows is None:
+                try:
+                    rows = pq.ParquetFile(t.out).metadata.num_rows
+                except Exception:  # noqa: BLE001
+                    rows = 0
+            g["rows"] += int(rows)
+            g["bytes"] += t.out.stat().st_size
+        g["files"].append({"label": t.label or "all", "status": st, "rows": rows, "seconds": t.meta().get("seconds")})
+    tot = {k: sum(g[k] for g in groups.values()) for k in ("done", "stale", "missing", "rows", "bytes")}
+    secs = [f["seconds"] for g in groups.values() for f in g["files"] if f["seconds"]]
+    left = tot["stale"] + tot["missing"]
+    tot["eta_sec"] = (sum(secs) / len(secs) * left) if secs and left else None
+    return {"groups": list(groups.values()), "total": tot, "files": len(tasks)}
+
+
 def print_status(tasks: list[Task]) -> dict:
     """Table of every planned file, grouped, without contacting WRDS."""
     for t in tasks:

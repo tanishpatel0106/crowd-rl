@@ -6,6 +6,7 @@ Synthetic (runs anywhere):
   evaluate          Capacity curves, shortfall decomposition, tests and decision rules for P0-P6
   report            Plot capacity curves / write a markdown summary from evaluation.json
   explain           Attribution, reason codes, distillation and saving attribution for a P3 checkpoint
+  ui                Results UI in the browser (capacity, RL training metrics, crowd features, data status)
 WRDS (needs WRDS_USERNAME / WRDS_PASSWORD and direct network access to WRDS):
   wrds-check        Confirm access to every table in configs/wrds.yaml
   wrds-describe     List the columns of a WRDS table
@@ -60,7 +61,8 @@ def cmd_oracle_recovery(args):
     tr = cfg.get("train", {})
     pol, log = train_pathwise(env, "P3", iters=args.iters or tr.get("iters", 200), batch=tr.get("batch", 16),
                               pool=tr.get("pool", 128), lr=tr.get("lr", 1e-3), seed=args.seed,
-                              init_scale=tr.get("init_scale", 1.0), log_every=20)
+                              init_scale=tr.get("init_scale", 1.0), log_every=20,
+                              runs_dir=str(ROOT / "runs"), tag="oracle-recovery", config=cfg)
     rng = np.random.default_rng(10_000 + args.seed)
     diffs, m, b = [], [], []
     for _ in range(args.eval_batches):
@@ -104,7 +106,7 @@ def cmd_train(args):
                 from .train.ppo import train_ppo
 
                 net, log = train_ppo(env, iters=args.iters or tr.get("ppo_iters", 100), batch=tr.get("batch", 16),
-                                     pool=tr.get("pool", 128), seed=seed)
+                                     pool=tr.get("pool", 128), seed=seed, runs_dir=args.runs, config=cfg)
                 out.mkdir(parents=True, exist_ok=True)
                 torch.save({"kind": "P5", "state_dict": net.state_dict()}, out / f"P5_seed{seed}.pt")
                 (out / f"P5_seed{seed}_log.json").write_text(json.dumps(log, indent=1))
@@ -112,7 +114,8 @@ def cmd_train(args):
                 train_pathwise(env, kind, iters=args.iters or tr.get("iters", 300), batch=tr.get("batch", 16),
                                pool=tr.get("pool", 128), lr=tr.get("lr", 1e-3) if kind != "P6" else tr.get("lr_p6", 2e-2),
                                seed=seed, out_dir=out, hidden=tr.get("hidden", 64),
-                               attention=not args.no_attention, log_every=tr.get("log_every", 10))
+                               attention=not args.no_attention, log_every=tr.get("log_every", 10),
+                               runs_dir=args.runs, config=cfg)
 
 
 def _load_checkpoints(ckpt_dir: Path, env, seed: int):
@@ -167,6 +170,12 @@ def cmd_explain(args):
     print(json.dumps(res, indent=1, default=str)[:4000])
 
 
+def cmd_ui(args):
+    from .ui.server import serve
+
+    serve(args.host, args.port, open_browser=not args.no_browser)
+
+
 def _wrds_cfg(path):
     return _load_yaml(path)
 
@@ -189,27 +198,11 @@ def cmd_wrds_describe(args):
 
 
 def cmd_extract(args):
-    from .wrds_io import extract_13f, extract_compustat, extract_crsp, extract_mutual_funds, extract_taq_indicators, plan
+    from .wrds_io import plan
+    from .wrds_io.tasks import build_tasks
 
     cfg = _wrds_cfg(args.config)
-    raw = Path(args.raw)
-    s, e = cfg["sample"]["start_year"], cfg["sample"]["end_year"]
-    t = cfg["tables"]
-    steps = args.only or ["crsp", "compustat", "13f", "mf", "taq"]
-    tasks = []
-    if "crsp" in steps:
-        tasks += extract_crsp.tasks(raw / "crsp", s - 2, e, t)
-    if "compustat" in steps:
-        tasks += extract_compustat.tasks(raw / "compustat", s - 3, e, t)
-    if "13f" in steps:
-        tasks += extract_13f.tasks(raw / "tfn", s - 1, e, t)
-    if "mf" in steps:
-        tasks += extract_mutual_funds.tasks(raw, s - 1, e, t)
-    if "taq" in steps:
-        tasks += extract_taq_indicators.tasks(raw, s, e, cfg["taq_iid"])
-    if args.years:
-        keep = {str(y) for y in args.years}
-        tasks = [x for x in tasks if x.label in keep]
+    tasks = build_tasks(cfg, Path(args.raw), args.only, args.years)
     if args.status:
         plan.print_status(tasks)
         return
@@ -269,6 +262,7 @@ def main(argv=None):
     s.add_argument("--projection", choices=["cvx", "fast"])
     s.add_argument("--no-attention", action="store_true")
     s.add_argument("--out", default=str(ROOT / "checkpoints"))
+    s.add_argument("--runs", default=str(ROOT / "runs"), help="per-run metrics for the UI")
     s.set_defaults(fn=cmd_train)
 
     s = sub.add_parser("evaluate")
@@ -293,6 +287,12 @@ def main(argv=None):
     s.add_argument("--aum", type=float, default=2500.0)
     s.add_argument("--out", default=str(ROOT / "results"))
     s.set_defaults(fn=cmd_explain)
+
+    s = sub.add_parser("ui", help="open the results UI in the browser")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8050)
+    s.add_argument("--no-browser", action="store_true")
+    s.set_defaults(fn=cmd_ui)
 
     wcfg = str(ROOT / "configs" / "wrds.yaml")
     s = sub.add_parser("wrds-check")

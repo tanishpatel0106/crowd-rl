@@ -14,7 +14,8 @@ dependencies = [
 
 [project.optional-dependencies]
 wrds = ["sqlalchemy>=2", "psycopg2-binary"]
-dev = ["pytest"]
+dev = ["pytest", "httpx"]
+ui = ["fastapi", "uvicorn"]
 
 [project.scripts]
 crowdrl = "crowdrl.cli:main"

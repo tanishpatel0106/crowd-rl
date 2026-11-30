@@ -27,6 +27,19 @@ crowdrl explain                               # reason codes, saving attribution
 Useful flags: `--projection cvx` uses the exact cvxpylayers QP (the reference, about 10x slower) instead
 of the fast closed-form layer; `--no-attention` is the set-attention ablation.
 
+## Results UI
+
+```bash
+pip install -e ".[ui]"     # fastapi + uvicorn
+crowdrl ui                 # opens http://127.0.0.1:8050
+```
+
+A local web app over the project's output folders: capacity curves, RL training metrics (live while
+`crowdrl train` runs), crowd capital and Gate A from your WRDS features, calibration and replay, WRDS
+extraction progress, validation and explainability. It only reads files and never contacts WRDS. The
+built app is committed in `ui/dist`, so Node is only needed to change the UI (`cd ui && npm install &&
+npm run dev`, which proxies `/api` to a running `crowdrl ui`).
+
 ## Real data (WRDS)
 
 Credentials come only from the environment: `export WRDS_USERNAME=... WRDS_PASSWORD=...`.

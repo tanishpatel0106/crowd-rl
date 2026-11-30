@@ -201,6 +201,8 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True) -> dic
     res["kappa_mean"].to_parquet(out / "kappa_mean.parquet")
     res["kappa_var"].to_parquet(out / "kappa_var.parquet")
     res["p_unwind"].to_frame("p_unwind").to_parquet(out / "p_unwind.parquet")
+    res["readings"].set_index("date").to_parquet(out / "kappa_readings.parquet")
+    res["r_scale"].to_frame("r_scale").to_parquet(out / "noise_scale.parquet")
     qh0 = pd.DataFrame(res["q_hat"][:, 0], index=dates, columns=cols)
     qh0.to_parquet(out / "q_hat_h0.parquet")
     np.save(out / "q_hat.npy", res["q_hat"])

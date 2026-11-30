@@ -57,7 +57,7 @@ class _Sampler:
 
 
 def train_ppo(env, iters=100, batch=16, pool=128, lr=3e-4, epochs=4, clip=0.2, gae=0.95, seed=0,
-              reward_scale=100.0, log_every=5, verbose=True):
+              reward_scale=100.0, log_every=5, verbose=True, runs_dir=None, tag="", config=None):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     ns, ng = n_features(env)
@@ -65,6 +65,11 @@ def train_ppo(env, iters=100, batch=16, pool=128, lr=3e-4, epochs=4, clip=0.2, g
     opt = torch.optim.Adam(net.parameters(), lr=lr)
     ep_pool = EpisodePool(env, pool, rng)
     delta = env.ecfg.delta
+    from .pathwise import rollout_metrics
+    from .tracking import RunLogger
+
+    run = RunLogger(runs_dir, "P5", seed, iters, {"lr": lr, "batch": batch, "epochs": epochs, "clip": clip,
+                                                 "projection": env.ecfg.projection, **(config or {})}, tag) if runs_dir else None
     log, t0 = [], time.time()
     for it in range(1, iters + 1):
         data = ep_pool.batch(batch)
@@ -96,6 +101,7 @@ def train_ppo(env, iters=100, batch=16, pool=128, lr=3e-4, epochs=4, clip=0.2, g
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         flat = lambda z: z.reshape(E * T, *z.shape[2:])
         Xf, Gf, Af, LPf, advf, retf = map(flat, (X, G, A, LP, adv, ret))
+        stats = {"policy_loss": [], "value_loss": [], "entropy": [], "approx_kl": [], "clip_frac": []}
         for _ in range(epochs):
             perm = torch.randperm(E * T)
             for chunk in perm.split(256):
@@ -109,14 +115,27 @@ def train_ppo(env, iters=100, batch=16, pool=128, lr=3e-4, epochs=4, clip=0.2, g
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 opt.step()
+                with torch.no_grad():
+                    stats["policy_loss"].append(pl.item())
+                    stats["value_loss"].append(vl.item())
+                    stats["entropy"].append(d.entropy().mean().item())
+                    stats["approx_kl"].append((LPf[chunk] - lp).mean().item())
+                    stats["clip_frac"].append(((ratio - 1).abs() > clip).float().mean().item())
         if it % 5 == 0:
             ep_pool.refresh_some()
+        if run:
+            run.log(it, {"mean_episode_reward_per_aum": float(r.sum(1).mean() / reward_scale),
+                         "policy_std": float(net.log_std.exp()), **{k: float(np.mean(v)) for k, v in stats.items()},
+                         **rollout_metrics(rec, params.aum, env.mcfg.T, env.uni.V)})
         if it % log_every == 0 or it == 1:
             row = {"iter": it, "mean_episode_reward_per_aum": float(r.sum(1).mean() / reward_scale),
                    "std": float(net.log_std.exp()), "sec": round(time.time() - t0, 1)}
             log.append(row)
             if verbose:
                 print(json.dumps(row), flush=True)
+    if run:
+        torch.save({"kind": "P5", "state_dict": net.state_dict()}, run.dir / "policy.pt")
+        run.finish()
     return net, log
 
 
