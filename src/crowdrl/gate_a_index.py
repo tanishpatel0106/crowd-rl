@@ -74,8 +74,50 @@ def gate_a_known_index(cfg: dict, raw: Path, feat: Path, verbose: bool = True) -
             log(f"Gate A ({tr}) with known {name} capital: OOS t = {_f(o['t'])} "
                 f"({'passes' if g['gate_A_passed'] else 'fails'}); in-sample t = {_f(i['t'])}  "
                 f"[{res['oos_event_days']} out-of-sample event days]")
+        for tr in ["linear", "sqrt"]:
+            if res[tr]["gate_A_passed"]:
+                log(f"  {name} ({tr}) passes - checking whether single days / stock-days drive it ...")
+                res[tr]["influence"] = _influence(ret_s, oi, q, V, split, sigma, univ_s, tr, log)
         out["tests"][name] = res
         del q
     (feat / "gate_a_known_index.json").write_text(json.dumps(_finite(out), indent=1, default=str))
     log(f"written {feat / 'gate_a_known_index.json'}  [{lap()}]")
+    return out
+
+
+def _influence(ret_s, oi, q, V, split, sigma, univ_s, transform, log, top: int = 10) -> dict:
+    """Leave-one-event-day-out and drop-the-most-extreme-stock-day re-fits of an out-of-sample pass, and the
+    stock-days with the largest forecast participation |q/V| (what a linear fit leans on)."""
+    t_of = lambda g: g["out_of_sample"]["q_v"]["t"]
+    rows = univ_s.fillna(False).astype(bool)
+    ev = q.index[(q.index >= split) & (q.abs().sum(1) > 0).to_numpy()]
+    by_day = []
+    for d in ev:
+        r = rows.copy()
+        r.loc[d] = False
+        g = gate_a_panels(ret_s, oi, q, V, split, controls={"vol": sigma}, rows=r, transform=transform)
+        by_day.append({"dropped_day": str(d.date()), "t": t_of(g), "passes": bool(g["gate_A_passed"])})
+    z = (q.loc[ev] / V.loc[ev]).where(rows.loc[ev])
+    zs = z.stack()
+    zs = zs[np.isfinite(zs)]
+    big = zs.abs().sort_values(ascending=False).head(top)
+    obs = [{"date": str(d.date()), "permno": int(c), "q_over_V": float(zs[(d, c)]),
+            "ret_oc": float(ret_s.at[d, c]), "oi_over_V": float(oi.at[d, c] / V.at[d, c])} for d, c in big.index]
+    r = rows.copy()
+    d0, c0 = big.index[0]
+    r.at[d0, c0] = False
+    g1 = gate_a_panels(ret_s, oi, q, V, split, controls={"vol": sigma}, rows=r, transform=transform)
+    ts = [x["t"] for x in by_day if x["t"] is not None and np.isfinite(x["t"])]
+    out = {"leave_one_day_out": by_day, "min_t_leaving_one_day_out": float(min(ts)) if ts else None,
+           "passes_every_leave_one_day_out": all(x["passes"] for x in by_day),
+           "t_without_most_extreme_stock_day": t_of(g1), "most_extreme_stock_days": obs}
+    worst = min(by_day, key=lambda x: x["t"] if x["t"] is not None and np.isfinite(x["t"]) else np.inf) if by_day else None
+    log(f"    leave-one-event-day-out: min OOS t = {_f(out['min_t_leaving_one_day_out'])}"
+        + (f" (dropping {worst['dropped_day']})" if worst else "")
+        + f"; passes on every subsample: {out['passes_every_leave_one_day_out']}")
+    log(f"    without the single most extreme stock-day ({obs[0]['date']}, permno {obs[0]['permno']}, "
+        f"q/V = {obs[0]['q_over_V']:.3g}, return {obs[0]['ret_oc']:.2%}): OOS t = {_f(t_of(g1))}")
+    for o in obs[:5]:
+        log(f"      {o['date']} permno {o['permno']}: q/V {o['q_over_V']:.3g}, open-to-close {o['ret_oc']:.2%}, "
+            f"OI/V {o['oi_over_V']:.3g}")
     return out

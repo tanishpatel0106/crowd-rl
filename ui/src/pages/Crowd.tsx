@@ -112,6 +112,20 @@ function KnownIndexGate({ g, m }: { g: any; m: any }) {
           ))}</tbody>
         </table>
       </div>
+      {tests.flatMap(([k, r]) => ["linear", "sqrt"].filter((tr) => r[tr]?.influence).map((tr) => {
+        const inf = r[tr].influence;
+        const robust = inf.passes_every_leave_one_day_out && (inf.t_without_most_extreme_stock_day ?? 0) > 1.96;
+        return (
+          <div key={`${k}-${tr}`} className="mt-3 rounded-lg border border-white/[0.06] p-3 text-xs text-neutral-300">
+            <div className="mb-1 flex flex-wrap items-center gap-2">
+              <span className="font-medium text-neutral-100">{INDEX_LABEL[k] || k} · {tr} pass:</span>
+              <Pill tone={robust ? "ok" : "warn"}>{robust ? "robust to dropping single days / stock-days" : "driven by a few days or stock-days"}</Pill>
+            </div>
+            leave-one-event-day-out min t {tStr(inf.min_t_leaving_one_day_out)} · without the most extreme stock-day t {tStr(inf.t_without_most_extreme_stock_day)}
+            {inf.most_extreme_stock_days?.[0] && <> · most extreme: {inf.most_extreme_stock_days[0].date}, permno {inf.most_extreme_stock_days[0].permno}, q/V {Number(inf.most_extreme_stock_days[0].q_over_V).toPrecision(3)}</>}
+          </div>
+        );
+      }))}
       {cal.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-2 text-xs">
           {cal.map((k) => <Pill key={k} tone="warn">{k}: order-flow filter {fmtM(m.kappa_last?.[k] ?? 0)} vs prior {fmtM(m.kappa_prior?.[k] ?? 0)}</Pill>)}
