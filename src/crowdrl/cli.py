@@ -13,6 +13,7 @@ WRDS (needs WRDS_USERNAME / WRDS_PASSWORD and direct network access to WRDS):
   extract           Pull CRSP, Compustat, CCM, 13F, mutual funds, Intraday Indicators -> data/raw
   build-features    Factors, trade vectors, crowd filter, crowd forecasts, Gate A -> data/features
   gate-a-index      Gate A on index-fund rebalancing (S&P 500, Russell) with known capital
+  crowding-episodes Order flow along factor holdings in known crowding episodes (2007, 2009, 2020, ...)
   calibrate         Calibrate the simulator to WRDS panels -> configs/calibrated.yaml, results/calibration.json
   replay            Historical replay of P0-P6 with the impact overlay -> results/replay_evaluation.json
   demo-real         Run build-features on a synthetic fake-WRDS dataset (no WRDS needed)
@@ -268,6 +269,15 @@ def cmd_gate_a_index(args):
     gate_a_known_index(cfg, Path(args.raw), Path(args.features))
 
 
+def cmd_crowding_episodes(args):
+    from .crowding_episodes import crowding_episodes
+
+    cfg = _wrds_cfg(args.config)
+    cfg = _merge(cfg, {"sample": {"start": cfg["sample"].get("start", f"{cfg['sample']['start_year']}-01-01"),
+                                  "end": cfg["sample"].get("end", f"{cfg['sample']['end_year']}-12-31")}})
+    crowding_episodes(cfg, Path(args.raw), Path(args.features))
+
+
 def cmd_demo_real(args):
     from .pipeline_real import build_features
     from .testing.fake_wrds import make_fake_wrds
@@ -372,6 +382,11 @@ def main(argv=None):
     s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
     s.add_argument("--features", default=str(ROOT / "data" / "features"))
     s.set_defaults(fn=cmd_gate_a_index)
+    s = sub.add_parser("crowding-episodes", help="order flow along factor holdings in known crowding episodes")
+    s.add_argument("--config", default=wcfg)
+    s.add_argument("--raw", default=str(ROOT / "data" / "raw"))
+    s.add_argument("--features", default=str(ROOT / "data" / "features"))
+    s.set_defaults(fn=cmd_crowding_episodes)
     s = sub.add_parser("calibrate", help="calibrate the simulator to WRDS panels (writes configs/calibrated.yaml)")
     s.add_argument("--config", default=wcfg)
     s.add_argument("--train-config", default=str(ROOT / "configs" / "train.yaml"))

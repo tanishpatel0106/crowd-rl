@@ -21,7 +21,8 @@ from ..impact.cost_model import EPS_Z
 
 def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", end: str = "2013-12-31",
                    kappa_mom: float = 3000.0, seed: int = 0, n_funds: int = 12, holdings_per_fund: int = 40,
-                   trend_flow: float = 0.0, kappa_index: float = 0.0, index_cutoffs: tuple = (50, 120)) -> dict:
+                   trend_flow: float = 0.0, kappa_index: float = 0.0, index_cutoffs: tuple = (50, 120),
+                   unwind: tuple | None = None, unwind_frac: float = 0.5) -> dict:
     """trend_flow ($M per unit of momentum weight): persistent buying of the momentum long leg (and selling of
     the short leg) every day, unrelated to rebalancing - e.g. trend-chasing investors.  Real data has flows like
     this; a filter that reads daily holdings-aligned imbalance as capital changes drifts on it.
@@ -76,6 +77,9 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
             w = w_drift
         held_w[t] = w
         q[t] = kappa_mom * sum(omega[s] * d[t - s] for s in range(len(omega)) if t - s >= 0)
+        if unwind is not None and pd.Timestamp(unwind[0]) <= dates[t] <= pd.Timestamp(unwind[1]) and t > 0:
+            n_uw = int(((dates >= pd.Timestamp(unwind[0])) & (dates <= pd.Timestamp(unwind[1]))).sum())
+            q[t] -= kappa_mom * unwind_frac / n_uw * held_w[t - 1]     # crowd de-levers its existing book
         if t in recon_t and pending is not None:               # index funds rebalance at today's close
             if mem is not None:
                 me_prev = V * P[t - 1] / P[0]

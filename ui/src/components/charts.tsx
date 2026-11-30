@@ -92,6 +92,33 @@ export function Lines({ data, x, series, height = 240, yFormat, yRightFormat, xF
   );
 }
 
+/** Weekly series on a time axis with shaded windows (e.g. crowding episodes). */
+export function ShadedLines({ dates, series, windows, height = 260, yFormat }:
+  { dates: string[]; series: { key: string; values: (number | null)[]; color?: string }[];
+    windows: { start: string; end: string; label: string }[]; height?: number; yFormat?: (v: number) => string }) {
+  const rows = dates.map((d, i) => { const r: any = { t: Date.parse(d) }; series.forEach((s) => { r[s.key] = s.values[i]; }); return r; });
+  const colored = series.map((s, i) => ({ ...s, color: s.color || SERIES[i % SERIES.length] }));
+  return (
+    <div className="min-w-0">
+      <SeriesLegend series={colored} />
+      <ChartFrame height={height}>
+        <LineChart data={rows} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+          {GRID}
+          <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} {...AXIS} minTickGap={40}
+            tickFormatter={(v) => String(new Date(v).getUTCFullYear())} />
+          <YAxis {...AXIS} width={44} tickFormatter={yFormat} domain={["auto", "auto"]} />
+          <Tooltip content={<ChartTooltip labelFormatter={(v: any) => new Date(v).toISOString().slice(0, 10)} valueFormatter={(v: number) => (yFormat ? yFormat(v) : Number(v).toFixed(2))} />} />
+          {windows.map((w) => (
+            <ReferenceArea key={w.label} x1={Date.parse(w.start) - 4 * 864e5} x2={Date.parse(w.end) + 4 * 864e5} fill="rgba(251,191,36,0.16)" stroke="none" />
+          ))}
+          <ReferenceLine y={0} stroke="rgba(148,163,184,0.4)" />
+          {colored.map((s) => <Line key={s.key} dataKey={s.key} stroke={s.color} strokeWidth={1.4} dot={false} isAnimationActive={false} connectNulls />)}
+        </LineChart>
+      </ChartFrame>
+    </div>
+  );
+}
+
 /** Event study: real-date mean with a ±2 s.e. band, placebo-date mean dashed, shaded execution window. */
 export function EventChart({ data, color = SERIES[0], height = 220, yFormat, window }:
   { data: { lag: number; real: number | null; lo: number | null; hi: number | null; placebo: number | null }[];

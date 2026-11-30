@@ -2,7 +2,8 @@ import React from "react";
 import { motion } from "framer-motion";
 import { CheckCircle2, FlaskConical, Microscope, ShieldAlert, XCircle } from "lucide-react";
 import { BentoCard, CardSpotlight, Code, Empty, GridBackground, Pill, Section, Spotlight } from "@/components/aceternity";
-import { fmtInt, usePoll } from "@/lib/api";
+import { fmtInt, SERIES, usePoll } from "@/lib/api";
+import { ShadedLines } from "@/components/charts";
 
 /* Every number on this page is read from data/features/*.json (written by build-features and gate-a-index). */
 
@@ -167,6 +168,8 @@ export default function Findings() {
         </BentoCard>
       </div>
 
+      {f.episodes && <Episodes ep={f.episodes} />}
+
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <CardSpotlight color={stop ? "rgba(251,191,36,0.08)" : "rgba(52,211,153,0.08)"}>
           <div className="flex items-start gap-3">
@@ -197,5 +200,46 @@ export default function Findings() {
         Sample {m.n_days ? `${fmtInt(m.n_days)} trading days × ${fmtInt(m.n_permnos)} stocks` : ""}; crowd strategies: {(m.factors || []).join(", ")}; FIP partial scaling ψ estimated {m.fip_psi?.psi_estimated != null ? Number(m.fip_psi.psi_estimated).toPrecision(2) : "—"} (t {tStr(m.fip_psi?.t)}). Details on the Crowd (WRDS) page.
       </p>
     </div>
+  );
+}
+
+function Episodes({ ep }: { ep: any }) {
+  const facs: string[] = Object.keys(ep.series || {});
+  const yrs = ep.dates?.length ? `${ep.dates[0].slice(0, 4)}–${ep.dates[ep.dates.length - 1].slice(0, 4)}` : "";
+  const cell = (st: any) => {
+    if (!st) return <td className="px-2 py-2 text-right text-neutral-600">—</td>;
+    const neg = st.mean_z < 0;
+    const tail = neg ? st.rank_low_pct : st.rank_high_pct;
+    const extreme = tail != null && tail <= 0.05;
+    return (
+      <td className="px-2 py-2 text-right tabular-nums">
+        <div className={extreme ? (neg ? "font-semibold text-rose-300" : "font-semibold text-emerald-300") : "text-neutral-300"}>{st.mean_z >= 0 ? "+" : ""}{st.mean_z.toFixed(1)}</div>
+        <div className="text-[11px] text-neutral-500">{tail != null ? `${neg ? "lowest" : "highest"} ${(100 * tail).toFixed(tail < 0.01 ? 1 : 0)}%` : ""}{st.factor_return != null ? ` · ret ${(100 * st.factor_return).toFixed(1)}%` : ""}</div>
+      </td>
+    );
+  };
+  const nExtreme = (ep.episodes || []).filter((e: any) => Object.values<any>(e.factors || {}).some((st) => st.mean_z < 0 && st.rank_low_pct != null && st.rank_low_pct <= 0.05)).length;
+  return (
+    <Section title="Known crowding episodes in public order flow" subtitle="Gate A asks whether crowd flow can be forecast day by day. This asks whether crowding is visible when it unwinds: order imbalance lined up against each factor's existing holdings (negative = selling the longs and buying the shorts), scored against the factor's whole history. Each episode is ranked against every window of the same length.">
+      <BentoCard span="" eyebrow={`${nExtreme} of ${(ep.episodes || []).length} episodes show an unwind among the most extreme 5% of windows for at least one factor`} title="Flow along factor holdings, by episode">
+        <div className="-mx-1 overflow-x-auto px-1">
+          <table className="w-full min-w-[720px] text-sm">
+            <thead><tr className="text-left text-xs text-neutral-500"><th className="py-1 font-medium">Episode</th>
+              {facs.map((k) => <th key={k} className="px-2 text-right font-medium">{k}</th>)}</tr></thead>
+            <tbody>{(ep.episodes || []).map((e: any) => (
+              <tr key={e.name} className="border-t border-white/[0.05]">
+                <td className="py-2 pr-3"><div className="text-neutral-100">{e.name}</div><div className="text-[11px] text-neutral-500">{e.start} – {e.end}</div></td>
+                {facs.map((k) => <React.Fragment key={k}>{cell(e.factors?.[k])}</React.Fragment>)}
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+        <p className="mt-3 text-xs text-neutral-500">{`Cells: mean daily score (median/MAD units) over the episode, its rank among all same-length windows ${yrs}, and the factor's long-short return. Bold = among the most extreme 5% of windows.`}</p>
+      </BentoCard>
+      <BentoCard span="" className="mt-4" eyebrow="Weekly mean score; shaded = episodes" title={`Order flow along factor holdings, ${yrs}`}>
+        <ShadedLines dates={ep.dates || []} series={facs.map((k, i) => ({ key: k, values: ep.series[k], color: SERIES[i % SERIES.length] }))}
+          windows={(ep.episodes || []).map((e: any) => ({ start: e.start, end: e.end, label: e.name }))} yFormat={(v) => v.toFixed(1)} />
+      </BentoCard>
+    </Section>
   );
 }
