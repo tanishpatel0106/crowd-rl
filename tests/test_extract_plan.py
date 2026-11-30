@@ -158,7 +158,7 @@ def test_outage_mid_run_trips_the_breaker(tmp_path, capsys):
         eng.fails = None                       # WRDS becomes unreachable after the pre-flight check
     t = threading.Timer(0.0, go_down)
     orig = plan._count
-    plan._count = lambda e, task: (t.start() if not t.is_alive() and not t.finished.is_set() else None) or 0
+    plan._count = lambda e, task, *a: (t.start() if not t.is_alive() and not t.finished.is_set() else None) or 0
     try:
         r = plan.run(ts, engine=eng, show_progress=False, workers=2, retry_base=0.01, breaker=3)
     finally:
@@ -176,3 +176,15 @@ def test_rejected_login_is_not_retried(tmp_path, capsys):
     assert eng.calls == 1 and r["aborted"]
     assert "Duo push" in out
     assert not plan.is_connection_error(Exception('connection to server ... failed: FATAL: PAM authentication failed'))
+
+
+def test_login_rejected_mid_run_stops_all_workers(tmp_path, capsys):
+    """Pre-flight login succeeds, then logins start failing: exactly one failed login per worker at most,
+    then nothing - no worker keeps retrying (each failed login risks a Duo lockout)."""
+    eng = _Flaky(_engine(tmp_path), fails=None, ok_first=1, msg='FATAL:  PAM authentication failed for user "t"')
+    ts = [Task("crsp.dsf", f"{k}", tmp_path / "raw" / f"f{k}.parquet", "select permno from dsf") for k in range(40)]
+    r = plan.run(ts, engine=eng, show_progress=False, workers=4, retry_base=0.01)
+    out = capsys.readouterr().out
+    assert r["aborted"] and "WRDS rejected a login" in out and "No further login attempts" in out
+    failed_logins = eng.calls - 1 - sum(1 for t in ts if t.status() == "done")
+    assert failed_logins <= 4 + 40 // 40          # at most one per in-flight worker, never one per file

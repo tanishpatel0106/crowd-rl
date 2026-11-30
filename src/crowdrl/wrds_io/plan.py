@@ -281,15 +281,20 @@ def check_connection(engine, retries: int = 2, retry_base: float = 5.0) -> None:
     raise ConnectionProblem(f"Cannot connect to WRDS: {err_text(last)}\n{connection_hint(last)}")
 
 
-def _count(engine, t: Task) -> int:
+def _count(engine, t: Task, stop=None, auth_err: list | None = None) -> int:
+    """Row count for the progress bar.  Never logs in again after a rejected login (stop is set)."""
     import sqlalchemy as sa
 
-    if not t.count:
+    if not t.count or (stop is not None and stop.is_set()):
         return 0
     try:
         with engine.connect() as conn:
             return int(conn.execute(sa.text(f"select count(*) from ({t.sql}) q"), t.params).scalar())
-    except Exception:  # noqa: BLE001 - the real pull reports the error
+    except Exception as e:  # noqa: BLE001 - the real pull reports other errors
+        if is_auth_error(e) and stop is not None:
+            if auth_err is not None and not auth_err:
+                auth_err.append(e)
+            stop.set()
         return 0
 
 
@@ -341,11 +346,18 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
         sizes = {}
         sizing = tqdm(total=len(pending), desc="Sizing files", unit="file", leave=False, dynamic_ncols=True,
                       disable=not show_progress)
-        futs = {pool.submit(_count, engine, t): t for t in pending}
+        auth_err: list = []
+        futs = {pool.submit(_count, engine, t, stop, auth_err): t for t in pending}
         for f in as_completed(futs):
             sizes[futs[f].name] = f.result()
             sizing.update(1)
         sizing.close()
+        if auth_err:
+            e = auth_err[0]
+            print(f"\nStopped: WRDS rejected a login.\n  Reason: {err_text(e)}\n  {connection_hint(e)}\n"
+                  "No further login attempts were made. Finished files are kept; run the same command again to resume.")
+            pool.shutdown(wait=True)
+            return {"pulled": 0, "skipped": skipped, "failed": [("login", err_text(e))], "aborted": err_text(e)}
         pending.sort(key=lambda t: -sizes.get(t.name, 0))     # biggest first: better load balance
         total_rows = sum(sizes.values())
         print(f"{total_rows:,} rows to pull across {len(pending)} files.", flush=True)
@@ -423,6 +435,11 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
                         with lock:
                             failed.append((t.name, err_text(e)))
                             overall.write(f"  FAILED  {t.name:<26}{err_text(e, 300)}")
+                            if is_auth_error(e) and abort[0] is None:
+                                # a rejected login stops EVERYTHING at once: no other worker may try to log in
+                                # (repeated failed logins trigger Duo lockouts)
+                                abort[0] = e
+                                stop.set()
                             if conn_err:
                                 streak[0] += 1
                                 if streak[0] >= breaker and abort[0] is None:
@@ -453,7 +470,10 @@ def run(tasks: list[Task], force: bool = False, engine=None, show_progress: bool
     pulled_n = len(pending) - len(failed) - not_attempted[0]
     print(f"\nPulled {pulled_n} files in {_fmt_dur(time.time() - t_start)}; {skipped} skipped; {len(failed)} failed"
           + (f"; {not_attempted[0]} not attempted" if not_attempted[0] else "") + ".")
-    if abort[0] is not None:
+    if abort[0] is not None and is_auth_error(abort[0]):
+        print(f"\nStopped: WRDS rejected a login.\n  Reason: {err_text(abort[0])}\n  {connection_hint(abort[0])}\n"
+              "No further login attempts were made. Finished files are kept; run the same command again to resume.")
+    elif abort[0] is not None:
         print(f"\nStopped early: {breaker} files in a row failed to connect to WRDS.\n  Reason: {err_text(abort[0])}\n"
               f"  {connection_hint(abort[0])}\nFinished files are kept; run the same command again to resume.")
     else:
