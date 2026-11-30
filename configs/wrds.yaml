@@ -51,8 +51,15 @@ universe:
   min_price: 5.0
   min_age_days: 252
 
-factors: [value, momentum, reversal, profitability, investment, low_risk]
-kappa0: {value: 20000, momentum: 30000, reversal: 5000, profitability: 10000, investment: 10000, low_risk: 10000}
+# canonical crowd strategies; the last three are the design's "index events" (S&P 500 adds/drops from
+# crsp.dsp500list, Russell reconstitution approximated from CRSP market caps) - traded at the effective-day close
+factors: [value, momentum, reversal, profitability, investment, low_risk, sp500, russell1000, russell2000]
+# prior capital ($M) following each strategy; the filter updates it.  Index priors are rough sample averages of
+# passive money tracking each index (order of magnitude only).  Gate A's t-statistic on the index part of the
+# forecast does not depend on their common scale.
+kappa0: {value: 20000, momentum: 30000, reversal: 5000, profitability: 10000, investment: 10000, low_risk: 10000,
+         sp500: 2000000, russell1000: 300000, russell2000: 150000}
+index_events: {n_large: 1000, n_total: 3000, band: 0.025, band_from: 2007}   # Russell approximation
 psi: 0.5            # FIP partial-scaling prior (estimated with crowd.fund_flow_pressure.estimate_psi)
 ridge: 0.0          # shrinkage in the 13F anchor regression (raise if factor vectors are collinear)
 gate_a_split: 0.6   # share of the sample used in-sample for Gate A

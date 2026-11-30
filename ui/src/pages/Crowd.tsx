@@ -49,6 +49,38 @@ function TCell({ w }: { w: any }) {
   );
 }
 
+function GateComponents({ c }: { c: any }) {
+  const rows = [
+    { key: "index_events", label: "Index events", note: (c.strategies?.index_events || []).join(", ") },
+    { key: "factors_and_fip", label: "Factor strategies + forced fund flow", note: (c.strategies?.factors_and_fip || []).join(", ") },
+  ];
+  return (
+    <BentoCard span="" eyebrow="Gate A re-run on each part of the crowd forecast q̂ separately (same split, same controls)" title="Where the forecastable crowd comes from">
+      <div className="-mx-1 overflow-x-auto px-1">
+        <table className="w-full min-w-[560px] text-sm tabular-nums">
+          <thead><tr className="text-left text-xs text-neutral-500"><th className="py-1 font-medium">Part of q̂</th>
+            <th className="text-right font-medium">Gate A linear (OOS t)</th><th className="text-right font-medium">Gate A sqrt (OOS t)</th></tr></thead>
+          <tbody>{rows.map((r) => (
+            <tr key={r.key} className="border-t border-white/[0.05]">
+              <td className="py-2 pr-3 text-neutral-200">{r.label}<div className="text-[11px] text-neutral-500">{r.note}</div></td>
+              {["linear", "sqrt"].map((tr) => {
+                const g = c[r.key]?.[tr];
+                return (
+                  <td key={tr} className="text-right">
+                    <span className="mr-2">{tStr(g?.out_of_sample?.q_v?.t)}</span>
+                    <Pill tone={g?.gate_A_passed ? "ok" : "bad"}>{g?.gate_A_passed ? "passes" : "fails"}</Pill>
+                  </td>
+                );
+              })}
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>
+      <p className="mt-3 text-xs text-neutral-500">The design's Gate A (cards above) uses the whole forecast. This split shows which crowd carries it: index-fund rebalancing at S&amp;P 500 changes and Russell reconstitution, or capital following the academic factor portfolios plus flow-forced mutual-fund trades.</p>
+    </BentoCard>
+  );
+}
+
 function Robustness({ rob, factors }: { rob: Record<string, any>; factors: string[] }) {
   const ms = Object.keys(rob);
   return (
@@ -153,6 +185,7 @@ export default function Crowd() {
                 <Pill>filter innovation variance {fmt(m.filter_innovation_var)}</Pill>
                 <Pill>measurement-noise scale {fmt(m.measurement_noise_scale)}</Pill>
                 <Pill>13F anchors {m.anchors_13f}/{m.quarters_13f ?? "—"}</Pill>
+                {m.fip_psi?.psi_estimated != null && <Pill>FIP ψ estimated {fmt(m.fip_psi.psi_estimated, 3)} (t {tStr(m.fip_psi.t)})</Pill>}
               </div>
             </div>
           </div>
@@ -162,6 +195,8 @@ export default function Crowd() {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {Object.entries(f.gate_a || {}).map(([k, g]: any) => <GateCard key={k} name={k} g={g} />)}
       </div>
+
+      {f.gate_components && <GateComponents c={f.gate_components} />}
 
       {f.event_time && <EventStudy et={f.event_time} factors={factors} />}
 

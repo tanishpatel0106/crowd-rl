@@ -21,10 +21,13 @@ from ..impact.cost_model import EPS_Z
 
 def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", end: str = "2013-12-31",
                    kappa_mom: float = 3000.0, seed: int = 0, n_funds: int = 12, holdings_per_fund: int = 40,
-                   trend_flow: float = 0.0) -> dict:
+                   trend_flow: float = 0.0, kappa_index: float = 0.0, index_cutoffs: tuple = (50, 120)) -> dict:
     """trend_flow ($M per unit of momentum weight): persistent buying of the momentum long leg (and selling of
     the short leg) every day, unrelated to rebalancing - e.g. trend-chasing investors.  Real data has flows like
-    this; a filter that reads daily holdings-aligned imbalance as capital changes drifts on it."""
+    this; a filter that reads daily holdings-aligned imbalance as capital changes drifts on it.
+    kappa_index ($M): capital tracking the (scaled-down) Russell 2000, i.e. ranks index_cutoffs[0]+1 ..
+    index_cutoffs[1] on the May rank day; it trades w_new - w_old at the close of each reconstitution day,
+    computed exactly as crowdrl.factors.index_events reconstructs it from CRSP prices and shares."""
     rng = np.random.default_rng(seed)
     root = Path(root)
     dates = pd.bdate_range(start, end)
@@ -51,6 +54,15 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     held_w = np.zeros((T, N))
     w = np.zeros(N)
     lr = np.zeros((T, N))
+    from ..factors.index_events import _weights, rank_day, recon_day, russell_split
+
+    years = sorted(set(dates.year))
+    rank_t = {dates.get_loc(rank_day(y, dates)): y for y in years if rank_day(y, dates) is not None
+              and rank_day(y, dates).year == y}
+    recon_t = {dates.get_loc(recon_day(y, dates)): y for y in years}
+    P = np.zeros((T, N))                                        # price path, as written to dsf below
+    mem, pending = None, None                                   # (large, small) in force / decided on the rank day
+    d_idx = np.zeros((T, N))
     for t in range(T):
         # formation date t: target from 12-1 momentum known at t-1 (log returns t-252 .. t-22),
         # matching build_factor(momentum_signal(ret).shift(1)); drift approximated with base returns
@@ -64,12 +76,24 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
             w = w_drift
         held_w[t] = w
         q[t] = kappa_mom * sum(omega[s] * d[t - s] for s in range(len(omega)) if t - s >= 0)
+        if t in recon_t and pending is not None:               # index funds rebalance at today's close
+            if mem is not None:
+                me_prev = V * P[t - 1] / P[0]
+                d_idx[t] = _weights(me_prev, pending[1]) - _weights(me_prev, mem[1])
+                q[t] += kappa_index * d_idx[t]
+            mem, pending = pending, None
         if t > 0 and trend_flow:
             trend[t] = trend_flow * held_w[t - 1]
         flow = q[t] + other[t] + trend[t]                                   # true net order flow ($M)
         z = flow / V
         ret[t] = base[t] + 0.8 * sigma * z * (z * z + EPS_Z ** 2) ** (-0.25)
         lr[t] = np.log1p(ret[t])
+        P[t] = 30.0 * np.exp(lr[:t + 1].sum(0)) if t < 2 else P[t - 1] * (1 + ret[t])
+        if t in rank_t:
+            y = rank_t[t]
+            prev = mem if mem is not None else (None, None)
+            pending = russell_split(V * P[t] / P[0], P[t], prev[0], prev[1], index_cutoffs[0], index_cutoffs[1],
+                                    0.025 if (y >= 2007 and mem is not None) else None)
     oi = q + other + trend + mis                                 # Lee-Ready measured imbalance
     mom = {"held": pd.DataFrame(held_w, index=dates, columns=permnos)}
     prc = 30.0 * np.exp(np.cumsum(np.log1p(ret), 0))
@@ -189,4 +213,5 @@ def make_fake_wrds(root: Path, n_stocks: int = 150, start: str = "2009-01-01", e
     for y in sorted(set(dates.year)):
         w(iid[pd.DatetimeIndex(iid["date"]).year == y], "taq_iid", f"year={y}")
     return {"files": out, "kappa_mom": kappa_mom,
-            "truth": {"q": pd.DataFrame(q, index=dates, columns=permnos), "flow": pd.DataFrame(q + other + trend, index=dates, columns=permnos), "trend": pd.DataFrame(trend, index=dates, columns=permnos), "V": V, "sigma": sigma}, "omega": omega.tolist(), "dates": (str(dates[0].date()), str(dates[-1].date()))}
+            "truth": {"q": pd.DataFrame(q, index=dates, columns=permnos), "flow": pd.DataFrame(q + other + trend, index=dates, columns=permnos), "trend": pd.DataFrame(trend, index=dates, columns=permnos), "V": V, "sigma": sigma,
+                      "index_trades": pd.DataFrame(d_idx, index=dates, columns=permnos)}, "omega": omega.tolist(), "dates": (str(dates[0].date()), str(dates[-1].date()))}

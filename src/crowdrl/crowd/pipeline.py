@@ -77,7 +77,7 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
                      rw_frac: float = 0.004, unwind_speed: float = 0.08, horizon: int = 5, progress: bool = False,
                      size: pd.DataFrame | None = None, adapt_noise: bool = True,
                      universe: pd.DataFrame | None = None, qhat_out: np.ndarray | None = None,
-                     change_readings: bool = False) -> dict:
+                     change_readings: bool = False, fip_scale: float = 1.0) -> dict:
     """Run the IMM filter day by day (causal).
 
     size:        lagged market cap panel; with it each daily regression controls for market-wide flow
@@ -85,6 +85,8 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
     adapt_noise: OLS standard errors ignore cross-stock correlation in order imbalance and understate
                  measurement noise; scale R by a causal running estimate of the innovation variance.
     qhat_out:    optional (T, H, N) array (e.g. a memory-mapped .npy) the crowd forecasts are written into.
+    fip_scale:   multiplies FIP in the crowd forecast only (estimated psi / configured psi); FIP stays a full
+                 control in the daily regressions.
     change_readings: also use the daily coefficient on current holdings as a reading of the capital *change*.
                  Off by default: persistent holdings-aligned order flow that is not rebalancing (e.g. trend-chasing
                  investors) biases that coefficient every day, and the filter integrates the bias into a drift in
@@ -97,7 +99,10 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
     K = len(names)
     dates, permnos = oi.index, oi.columns
     T, N = len(dates), len(permnos)
-    S = len(omega)
+    # execution profile: one shared (S,) profile or one row per strategy (K, S) - index funds trade on day 0
+    Om = np.asarray(omega, float)
+    Om = np.broadcast_to(Om, (K, Om.shape[-1])) if Om.ndim == 1 else Om
+    S = Om.shape[1]
 
     def _arr(df, dtype=np.float64):
         """(T, N) values aligned to dates x permnos without copying when already aligned."""
@@ -124,7 +129,7 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
             row = np.nan_to_num(a[pos[t]])
             if np.any(row != 0):
                 d_rows.setdefault(t, np.zeros((K, N)))[k] = row
-    held_src = [_rows(held[name]) for name in names]
+    held_src = [_rows(held[name]) if held.get(name) is not None else None for name in names]   # None: passive
     zeros_kn = np.zeros((K, N))
 
     def d_at(t):
@@ -134,16 +139,16 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
         out = np.zeros((K, N))
         if t < 0:
             return out
-        for k, (a, pos) in enumerate(held_src):
-            if pos[t] >= 0:
-                out[k] = np.nan_to_num(a[pos[t]])
+        for k, src in enumerate(held_src):
+            if src is not None and src[1][t] >= 0:
+                out[k] = np.nan_to_num(src[0][src[1][t]])
         return out
 
     def X_at(t):
         x = np.zeros((K, N))
         for s_ in range(S):
             if t - s_ >= 0 and (t - s_) in d_rows:
-                x += omega[s_] * d_rows[t - s_]
+                x += Om[:, s_, None] * d_rows[t - s_]
         return x
 
     imm = IMMFilter(IMMConfig(K=K, q_normal=(rw_frac * kappa0) ** 2, q_unwind=4 * (rw_frac * kappa0) ** 2,
@@ -186,9 +191,9 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
             for s_ in range(S):
                 src = t + hh - s_
                 if 0 <= src <= t and src in d_rows:
-                    acc += omega[s_] * (kap @ d_rows[src])
-            if f_t is not None:
-                acc += f_t
+                    acc += (kap * Om[:, s_]) @ d_rows[src]
+            if f_t is not None and fip_scale:
+                acc += fip_scale * f_t
             qhat[t, hh] = acc
         # today's measurements (enter the filter after trading)
         y = oi_v[t]
@@ -235,8 +240,8 @@ def run_crowd_filter(trade: dict[str, pd.DataFrame], held: dict[str, pd.DataFram
             meas.append((imm.H_change(idx), beta[K:][ch], se[K:][ch] ** 2))
         while anchors is not None and a_ptr < len(anchors) and anchors["date_available"].iloc[a_ptr] <= dates[t]:
             r = anchors.iloc[a_ptr]
-            z = np.array([r[f"kappa_{k}"] for k in names])
-            R = np.array([r[f"se_{k}"] for k in names]) ** 2
+            z = np.array([r.get(f"kappa_{k}", np.nan) for k in names], float)    # passive strategies: no 13F
+            R = np.array([r.get(f"se_{k}", np.nan) for k in names], float) ** 2
             okz = np.isfinite(z) & np.isfinite(R)
             if okz.any():
                 meas.append((imm.H_level(np.flatnonzero(okz)), z[okz], R[okz]))

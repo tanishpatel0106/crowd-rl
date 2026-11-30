@@ -96,6 +96,20 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
     gc.collect()
     univ = universe_mask(me, prc, ucfg.get("top_n", 3000), ucfg.get("min_price", 5.0), ucfg.get("min_age_days", 252))
     n_all = ret.shape[1]
+    # index-event strategies need the whole cross-section (ranks), so they are built before the restriction below
+    from .factors.index_events import INDEX_STRATEGIES, russell_trades, sp500_trades
+
+    want = cfg.get("factors", list(FACTOR_SPECS))
+    idx_strats = {}
+    if any(k.startswith("russell") for k in want):
+        ic = cfg.get("index_events", {})
+        rt = russell_trades(me, prc, int(ic.get("n_large", 1000)), int(ic.get("n_total", 3000)),
+                            float(ic.get("band", 0.025)), int(ic.get("band_from", 2007)))
+        idx_strats.update({k: v for k, v in rt.items() if not k.startswith("_")})
+    if "sp500" in want:
+        dsp = _read(crsp, "dsp500list")
+        if dsp is not None and len(dsp):
+            idx_strats["sp500"] = sp500_trades(dsp, me)
     # keep only stocks that are in the investable universe at some point in the sample (the universe itself was
     # ranked on the full cross-section above); this is what bounds memory at full scale
     in_sample = (ret.index >= start) & (ret.index <= end)
@@ -104,6 +118,8 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
     prc, me, dvol = (x[keep].astype(np.float32) for x in (prc, me, dvol))
     ret_oc = ret_oc[keep].astype(np.float32) if ret_oc is not ret else ret
     univ = univ[keep]
+    for v in idx_strats.values():
+        v["trade"] = v["trade"].reindex(columns=keep)
     gc.collect()
     log(f"panels: {ret.shape[0]} days x {len(keep)} permnos ever in the universe (of {n_all}); mean universe size "
         f"{univ.loc[in_sample].sum(1).mean():.0f}  [{lap()}]")
@@ -123,6 +139,14 @@ def market_panels(cfg: dict, raw: Path, log=lambda *a: None, lap=lambda: "") -> 
         sig["investment"] = accounting_panel(fa, "inv", ret.index, ret.columns)
     factors = {}
     for k in cfg.get("factors", list(FACTOR_SPECS)):
+        if k in INDEX_STRATEGIES:
+            if k not in idx_strats:
+                log(f"factor {k}: inputs missing - skipped")
+                continue
+            factors[k] = idx_strats[k]
+            log(f"factor {k} (index event, trades at the close of the effective day): "
+                f"{int(factors[k]['formation'].sum())} event dates  [{lap()}]")
+            continue
         if k not in sig:
             log(f"factor {k}: inputs missing - skipped")
             continue
@@ -231,7 +255,8 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
         s["prc"] = px.to_numpy()[rd.get_indexer(s["rdate"]), px.columns.get_indexer(s["permno"])]
         s["dollars"] = s["shares"] * s["prc"] / 1e6
         inst = s.groupby(["rdate", "permno"])["dollars"].sum().unstack()
-        held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()}
+        held_q = {k: f["held"].reindex(index=inst.index, method="ffill") for k, f in factors.items()
+                  if f.get("held") is not None}             # passive index money is not in the 13F channel
         avail = pd.Series(inst.index + pd.Timedelta(days=45), index=inst.index)
         size_q = me.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
         univ_q = univ.reindex(index=inst.index, method="ffill").reindex(columns=inst.columns)
@@ -253,14 +278,29 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
     else:
         omega = default_profile()
     log(f"execution profile omega = {np.round(omega, 3).tolist()}")
+    # FIP partial-scaling psi, estimated (not assumed) on the same first third as omega: how much of the
+    # flow-induced pressure shows up in signed order flow.  Scales FIP's share of the crowd forecast only.
+    fip_est = {"psi_config": float(cfg.get("psi", 0.5))}
+    fip_scale = 1.0
+    if fip is not None:
+        b, t_b = _estimate_fip_scale(oi.values[:n0], fip[:n0], V.values[:n0],
+                                     univ.reindex(index=dates[:n0], columns=cols).fillna(False).to_numpy(bool))
+        fip_scale = float(np.clip(b, 0.0, 1.0 / fip_est["psi_config"])) if np.isfinite(b) else 0.0
+        fip_est.update({"slope_on_fip": b, "t": t_b, "psi_estimated": fip_scale * fip_est["psi_config"]})
+        log(f"FIP partial scaling psi estimated on the first third: {fip_est['psi_estimated']:.3f} "
+            f"(slope {_f(b, '.3f')}, t {_f(t_b)}; configured prior {fip_est['psi_config']})")
+    calendar = [k for k in names_f if factors[k].get("calendar")]
+    Om = np.vstack([np.eye(len(omega))[0] if k in calendar else omega for k in names_f])
+    if calendar:
+        log(f"index-event strategies {calendar}: executed at the close of the effective day")
     # prior capital ($M) from the config sets the filter's starting point AND the scale of its uncertainty;
     # 13F anchors enter only as measurements (never as the starting value)
     kappa0 = np.array([cfg.get("kappa0", {}).get(k, 1000.0) for k in names_f], float)
     log(f"crowd filter over {len(dates)} days ...")
     size = me.shift(1).reindex(index=dates, columns=cols)
     qhat_mm = np.lib.format.open_memmap(out / "q_hat.npy", mode="w+", dtype=np.float32, shape=(len(dates), 5, len(cols)))
-    res = run_crowd_filter(trade, held, oi, V, omega, kappa0, fip=fip, anchors=anchors, progress=verbose, size=size,
-                           universe=univ.reindex(index=dates, columns=cols), qhat_out=qhat_mm)
+    res = run_crowd_filter(trade, held, oi, V, Om, kappa0, fip=fip, anchors=anchors, progress=verbose, size=size,
+                           universe=univ.reindex(index=dates, columns=cols), qhat_out=qhat_mm, fip_scale=fip_scale)
     qhat_mm.flush()
     log(f"crowd filter done; measurement-noise scale {res['r_scale'].iloc[-1]:.2f}  [{_lap()}]")
     if res["skip_reasons"]:
@@ -287,7 +327,7 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
     qh0 = pd.DataFrame(np.asarray(res["q_hat"][:, 0]), index=dates, columns=cols)
     qh0.to_parquet(out / "q_hat_h0.parquet")                 # q_hat.npy (all horizons) was written as it ran
     for k in names_f:
-        trade[k].reindex(index=dates).to_parquet(out / f"trade_{k}.parquet")
+        trade[k].reindex(index=dates, fill_value=0.0).to_parquet(out / f"trade_{k}.parquet")
     V.to_parquet(out / "adv.parquet")
     sigma.to_parquet(out / "sigma.parquet")
     oi.to_parquet(out / "oi.parquet")
@@ -308,6 +348,30 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
             "t =", round(gate[tr]["out_of_sample"]["q_v"]["t"], 2))
     (out / "gate_a.json").write_text(json.dumps(gate, indent=1, default=str))
     log(f"Gate A done  [{_lap()}]")
+
+    # ---------------- Gate A by crowd component: where does the forecastable crowd come from?
+    if calendar:
+        q_idx = np.zeros((len(dates), len(cols)), np.float32)
+        for k in calendar:                          # same forecast the filter made: max(kappa_t, 0) * d_t, day 0 only
+            kap = np.maximum(res["kappa_mean"][k].to_numpy(), 0.0)
+            tr = trade[k]
+            for j, t in enumerate(dates.get_indexer(tr.index)):
+                if t >= 0:
+                    q_idx[t] += np.float32(kap[t]) * np.nan_to_num(tr.iloc[j].to_numpy(np.float32))
+        q_idx = pd.DataFrame(q_idx, index=dates, columns=cols)
+        parts = {"index_events": q_idx, "factors_and_fip": qh0 - q_idx}
+        comps = {}
+        for part, qp in parts.items():
+            comps[part] = {}
+            for tr in ["linear", "sqrt"]:
+                g = gate_a_panels(ret_s, oi, qp, V, split, controls={"vol": sigma}, rows=univ_s, transform=tr)
+                comps[part][tr] = g
+                log(f"Gate A ({tr}) on the {part.replace('_', ' ')} part of the crowd forecast: "
+                    f"OOS t = {_f(g['out_of_sample']['q_v']['t'])} ({'passes' if g['gate_A_passed'] else 'fails'})")
+        comps["strategies"] = {"index_events": calendar, "factors_and_fip": [k for k in names_f if k not in calendar] + ["FIP"]}
+        (out / "gate_a_components.json").write_text(json.dumps(_finite(comps), indent=1, default=str))
+        del q_idx, parts
+        log(f"Gate A components done  [{_lap()}]")
 
     # ---------------- event-time diagnostic (real vs placebo formation dates)
     from .crowd.event_time import event_time
@@ -331,8 +395,9 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
         log(f"robustness: {meas} ({int(oi_m.notna().values.sum()):,} stock-days) - crowd filter, Gate A, event study ...")
         qtmp = np.lib.format.open_memmap(out / f"_q_hat_{meas}.npy", mode="w+", dtype=np.float32,
                                          shape=(len(dates), 5, len(cols)))
-        res_m = run_crowd_filter(trade, held, oi_m, V, omega, kappa0, fip=fip, anchors=anchors, progress=False,
-                                 size=size, universe=univ.reindex(index=dates, columns=cols), qhat_out=qtmp)
+        res_m = run_crowd_filter(trade, held, oi_m, V, Om, kappa0, fip=fip, anchors=anchors, progress=False,
+                                 size=size, universe=univ.reindex(index=dates, columns=cols), qhat_out=qtmp,
+                                 fip_scale=fip_scale)
         _, issues_m = _diagnostics(res_m, factors, dates, names_f, kappa0, anchors, anchor_quarters)
         qh0_m = pd.DataFrame(np.asarray(res_m["q_hat"][:, 0]), index=dates, columns=cols)
         gate_m = {tr: gate_a_panels(ret_s, oi_m, qh0_m, V, split, controls={"vol": sigma}, rows=univ_s, transform=tr)
@@ -349,7 +414,9 @@ def build_features(cfg: dict, raw: Path, out: Path, verbose: bool = True, robust
         del oi_m
     (out / "robustness.json").write_text(json.dumps(_finite(robust), indent=1))
     log(f"robustness done  [{_lap()}]")
-    meta = {"factors": names_f, "omega": omega.tolist(), "n_days": len(dates), "n_permnos": len(cols),
+    meta = {"factors": names_f, "omega": omega.tolist(), "calendar_strategies": calendar, "fip_psi": fip_est,
+            "n_days": len(dates),
+            "n_permnos": len(cols),
             "kappa_prior": dict(zip(names_f, kappa0.tolist())), **diag, "valid": not issues, "validity_issues": issues}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     return {"gate_a": gate, "meta": meta}
@@ -378,6 +445,30 @@ def _load_oi(raw: Path, dates, cols, column: str, scale: float):
 
     _read(raw, "taq_iid", columns=["date", "permno", column], reduce=red)
     return pd.DataFrame(arr * scale, index=dates, columns=cols)
+
+
+def _estimate_fip_scale(oi: np.ndarray, fip: np.ndarray, V: np.ndarray, rows: np.ndarray):
+    """Slope of order imbalance on the FIP forecast: WLS (1/V^2, V capped at the 1st percentile), both demeaned
+    within each day (removes market-wide flow), pooled over days; date-clustered t-statistic."""
+    sxx_t, sxy_t, sxx, sxy = [], [], 0.0, 0.0
+    for t in range(oi.shape[0]):
+        m = rows[t] & np.isfinite(oi[t]) & np.isfinite(fip[t]) & np.isfinite(V[t]) & (V[t] > 0)
+        if m.sum() < 20:
+            continue
+        v = np.maximum(V[t][m], np.percentile(V[t][m], 1))
+        w = 1.0 / v ** 2
+        x, y = fip[t][m].astype(np.float64), oi[t][m]
+        x = x - (w * x).sum() / w.sum()
+        y = y - (w * y).sum() / w.sum()
+        a, c = (w * x * x).sum(), (w * x * y).sum()
+        sxx_t.append(a); sxy_t.append(c)
+        sxx += a; sxy += c
+    if sxx <= 0:
+        return np.nan, np.nan
+    b = sxy / sxx
+    g = np.array(sxy_t) - b * np.array(sxx_t)            # per-day score
+    se = np.sqrt((g ** 2).sum()) / sxx
+    return float(b), float(b / se) if se > 0 else np.nan
 
 
 def _finite(o):

@@ -149,3 +149,37 @@ def test_streaming_gate_a_matches_table_version():
             for nm in a[part]:
                 np.testing.assert_allclose([a[part][nm]["coef"], a[part][nm]["se"]],
                                            [b[part][nm]["coef"], b[part][nm]["se"]], rtol=1e-6, atol=1e-12)
+
+
+def test_index_event_crowd_is_recovered_and_drives_gate_a(tmp_path):
+    """A Russell-2000-tracking crowd ($5bn), no factor crowd: the pipeline rebuilds the planted reconstitution
+    trades exactly, recovers the capital, estimates psi ~ 0 for FIP (pure noise here), and Gate A passes on the
+    index part of the forecast and not on the factor + FIP part."""
+    import numpy as np
+
+    from crowdrl.pipeline_real import market_panels
+
+    info = make_fake_wrds(tmp_path / "raw", n_stocks=150, start="2003-01-01", end="2013-12-31", kappa_mom=0.0,
+                          kappa_index=5000.0)
+    cfg = {"sample": {"start": "2004-01-01", "end": "2013-12-31"},
+           "universe": {"top_n": 3000, "min_price": 1.0, "min_age_days": 100},
+           "factors": ["momentum", "reversal", "sp500", "russell1000", "russell2000"],
+           "index_events": {"n_large": 50, "n_total": 120},
+           "kappa0": {"momentum": 100, "reversal": 30, "russell1000": 2000, "russell2000": 3000}}
+    tr = market_panels(cfg, tmp_path / "raw")["factors"]["russell2000"]["trade"]
+    assert len(tr) == 10
+    planted = info["truth"]["index_trades"].reindex(index=tr.index, columns=tr.columns).values
+    assert np.nanmax(np.abs(tr.values - planted)) < 1e-6
+    res = build_features(cfg, tmp_path / "raw", tmp_path / "feat", verbose=False, robustness=False)
+    assert "sp500" not in res["meta"]["factors"]                   # no dsp500list in the fake: skipped, not fatal
+    assert res["meta"]["valid"], res["meta"]["validity_issues"]
+    k = pd.read_parquet(tmp_path / "feat" / "kappa_mean.parquet")
+    assert abs(k["russell2000"].iloc[-1] / 5000 - 1) < 0.25
+    assert res["meta"]["fip_psi"]["psi_estimated"] < 0.1
+    comp = json.loads((tmp_path / "feat" / "gate_a_components.json").read_text())
+    assert comp["index_events"]["sqrt"]["gate_A_passed"]
+    assert not comp["factors_and_fip"]["sqrt"]["gate_A_passed"]
+    assert res["gate_a"]["sqrt"]["gate_A_passed"]
+    et = json.loads((tmp_path / "feat" / "event_time.json").read_text())["factors"]["russell2000"]
+    assert abs(et["real"]["window"]["mean"] / 5000 - 1) < 0.15 and et["real"]["window"]["t"] > 10
+    assert abs(et["placebo"]["window"]["t"]) < 3
