@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { Activity, BarChart3, Database, FlaskConical, Gauge, History, Users } from "lucide-react";
+import { Activity, BarChart3, Database, FileText, FlaskConical, Gauge, History, Users } from "lucide-react";
 import { AnimatedTabs, Pill } from "@/components/aceternity";
 import { usePoll } from "@/lib/api";
 import Overview from "@/pages/Overview";
+import Findings from "@/pages/Findings";
 import Capacity from "@/pages/Capacity";
 import Training from "@/pages/Training";
 import Crowd from "@/pages/Crowd";
@@ -12,6 +13,7 @@ import Replay from "@/pages/Replay";
 
 const PAGES = [
   { id: "overview", label: <span className="flex items-center gap-1.5"><Gauge size={14} />Overview</span> },
+  { id: "findings", label: <span className="flex items-center gap-1.5"><FileText size={14} />Findings</span> },
   { id: "capacity", label: <span className="flex items-center gap-1.5"><BarChart3 size={14} />Capacity</span> },
   { id: "training", label: <span className="flex items-center gap-1.5"><Activity size={14} />RL training</span> },
   { id: "crowd", label: <span className="flex items-center gap-1.5"><Users size={14} />Crowd (WRDS)</span> },
@@ -53,6 +55,7 @@ export default function App() {
       </header>
       <main className="mx-auto max-w-[1400px] px-4 pb-24 sm:px-6">
         {page === "overview" && <Overview go={go} />}
+        {page === "findings" && <Findings />}
         {page === "capacity" && <Capacity />}
         {page === "training" && <Training />}
         {page === "crowd" && <Crowd />}
