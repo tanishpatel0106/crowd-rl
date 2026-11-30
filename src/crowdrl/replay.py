@@ -34,8 +34,12 @@ def build_replay_data(wrds_cfg: dict, raw: Path, features: Path, cal: dict, test
     dates = dates[:-1]                                     # need r_{t+1}
     E = len(dates) // window
     if E == 0:
-        raise ValueError(f"no complete {window}-day window after {t0.date()} - extend the sample or set --test-start "
-                         f"earlier (in-sample replay)")
+        last = feat_dates[-1].date()
+        raise ValueError(
+            f"no complete {window}-day replay window after {t0.date()} (data ends {last}). The calibration used the "
+            f"whole sample, so nothing is left out of sample. Either\n"
+            f"  out of sample: crowdrl calibrate --train-end 2018-12-31 [--crowd holdings], retrain, then crowdrl replay\n"
+            f"  in sample (labelled as such): crowdrl replay --test-start 2019-01-01")
     dates = dates[: E * window]
     nxt = ret.index[ret.index.get_indexer(dates) + 1]
     N, K = len(permnos), len(used)
